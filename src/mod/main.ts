@@ -95,6 +95,9 @@ export default class OmoTab extends View {
         cx.notify()
       })
     if (checking()) return
+    // Opened by homo in place of a shell: the shell's pane goes the moment this view exists, in-process, so the two
+    // never show side by side. A parked shell has no pane, so a reloaded copy leaves it be.
+    if (this.shell && panes().some((p) => p.terminal === this.shell)) run('terminal.park', { terminal: this.shell })
     this.bindHerdrKeys(cx)
     this.ownPane = (shared(PANES) as Record<string, string> | undefined)?.[this.key] ?? null
     this.connect(cx)

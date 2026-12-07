@@ -70,11 +70,10 @@ async function open(prompt: string) {
   }
   const own = await ownPane()
   if (!own) return void (await herdr('tab.new', { name: 'omo', mod: 'omo', props: { key, cwd } }))
-  // Run from a herdr terminal, the GUI takes that pane's place. The shell is parked, not closed, so the GUI can
-  // bring it back (`homo shell`) the way quitting omo returns to the prompt.
+  // Run from a herdr terminal, the GUI takes that pane's place: the mod parks the shell as it starts. Parked, not
+  // closed, so the GUI can bring it back (`homo shell`) the way quitting omo returns to the prompt.
   const gui = await split(own.pane, { mod: 'omo', props: { key, cwd, shell: own.terminal } })
   await herdr('pane.focus', { pane: gui })
-  await herdr('terminal.park', { terminal: own.terminal })
 }
 
 async function ownPane(): Promise<{ pane: string; terminal: string } | undefined> {
