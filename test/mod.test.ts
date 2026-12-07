@@ -55,6 +55,14 @@ let cursor: number | null
 const cx = { notify() {} } as never
 const keys = { notify() {}, stop_propagation() {} } as never
 
+// An arrow as the composer's binding delivers it; true when taken, false when left to the textarea.
+function arrow(key: 'up' | 'down' | 'left' | 'right'): boolean {
+  let stopped = false
+  const arrowKeys = { notify() {}, propagate: () => (stopped = false), stop_propagation: () => (stopped = true) }
+  tab.arrowKey(key, arrowKeys as never)
+  return stopped
+}
+
 beforeEach(() => {
   tab = new OmoTab()
   sent = []
@@ -390,6 +398,23 @@ describe('session navigation', () => {
     tab.submit(cx)
     expect(tab.navPicker).toBeNull()
     expect(sent.at(-1)).toMatchObject({ type: 'navigate_tree', entryId: 'u1' })
+  })
+
+  test('the resume picker steps with the arrows, switches on Enter and closes on Escape', () => {
+    const row = (id: string) => ({ id, text: id, depth: 0 })
+    tab.openNav('resume', 'Resume', [row('/s/a.jsonl'), row('/s/b.jsonl')])
+    expect(arrow('up')).toBe(true)
+    expect(tab.navPicker?.at).toBe(1)
+    arrow('down')
+    arrow('down')
+    tab.submit(cx)
+    expect(sent.at(-1)).toEqual({ type: 'switch_session', sessionPath: '/s/b.jsonl' })
+
+    tab.openNav('resume', 'Resume', [row('/s/a.jsonl')])
+    typed = 'a'
+    tab.composerKey({ key: 'escape', keystroke: 'escape' } as never, keys)
+    expect(tab.navPicker).toBeNull()
+    expect(typed).toBe('')
   })
 
   test.each([
@@ -1404,6 +1429,85 @@ describe('submitting', () => {
       },
     ])
     expect(tab.ask).toBeNull()
+  })
+
+  describe('card keys', () => {
+    const none = { alt: false, platform: false, control: false, shift: false }
+    const press = (key: string) =>
+      key === 'escape' ? tab.askKey({ key, keystroke: key, modifiers: none } as never, keys) : arrow(key as never)
+
+    test('arrows pick a select option with Enter, wrapping around', () => {
+      feed({ type: 'extension_ui_request', id: 's1', method: 'select', title: 'Which?', options: ['A', 'B', 'C'] })
+      expect(press('up')).toBe(true)
+      expect(tab.highlighted(tab.ask!)).toBe(2)
+      press('down')
+      press('down')
+      tab.submit(cx)
+      expect(sent).toEqual([{ type: 'extension_ui_response', id: 's1', value: 'B' }])
+    })
+
+    test('left and right choose No on a confirm', () => {
+      feed({ type: 'extension_ui_request', id: 'c1', method: 'confirm', title: 'Sure?', message: 'Really?' })
+      press('right')
+      tab.submit(cx)
+      expect(sent).toEqual([{ type: 'extension_ui_response', id: 'c1', confirmed: false }])
+    })
+
+    test('Escape dismisses the card', () => {
+      feed({ type: 'extension_ui_request', id: 's1', method: 'select', title: 'Which?', options: ['A'] })
+      expect(press('escape')).toBe(true)
+      expect(sent).toEqual([{ type: 'extension_ui_response', id: 's1', cancelled: true }])
+      expect(tab.ask).toBeNull()
+    })
+
+    test('leave the keys to the composer while it holds text', () => {
+      feed({ type: 'extension_ui_request', id: 's1', method: 'select', title: 'Which?', options: ['A', 'B'] })
+      typed = 'a steer'
+      expect(press('down')).toBe(false)
+      expect(press('escape')).toBe(false)
+      expect(tab.ask?.id).toBe('s1')
+    })
+
+    test('Enter picks a question option, moves to the next question, then submits', () => {
+      const questions = [
+        {
+          id: 'a',
+          header: 'Color',
+          question: 'Which?',
+          options: [{ label: 'Red' }, { label: 'Blue' }],
+          multiSelect: false,
+        },
+        { id: 'b', header: 'Size', question: 'Which?', options: [{ label: 'S' }], multiSelect: false },
+      ]
+      feed({
+        type: 'extension_ui_request',
+        id: 'q1',
+        method: 'question',
+        waitForAnswer: true,
+        questions,
+        deadlineAtMs: 1,
+      })
+      press('down')
+      tab.submit(cx)
+      expect(tab.highlighted(tab.ask!)).toBe(2)
+      tab.submit(cx)
+      expect(tab.highlighted(tab.ask!)).toBe(3)
+      tab.submit(cx)
+      expect(sent.at(-1)).toEqual({
+        type: 'extension_ui_response',
+        id: 'q1',
+        answers: { a: { selected: ['Blue'] }, b: { selected: ['S'] } },
+      })
+    })
+
+    test('Escape folds an opened answer-later question instead of dismissing it', () => {
+      feed(question('q1', 't1', false))
+      tab.opened.add('q1')
+      press('escape')
+      expect(tab.folded(tab.ask!)).toBe(true)
+      expect(press('down')).toBe(false)
+      expect(sent).toEqual([])
+    })
   })
 
   test('/answer opens the n-th pending request and /answer skip dismisses the shown one', () => {

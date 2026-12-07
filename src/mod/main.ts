@@ -68,6 +68,7 @@ import type {
   Model,
   OmoTheme,
   QuestionAsk,
+  QuestionSpec,
   QueuedInput,
   QueueMode,
   SavedSession,
@@ -121,6 +122,10 @@ const QUEUE_KEYS = [
   { keystroke: 'alt-enter', action: 'omo_follow_up', context: 'OmoComposer > Input' },
   { keystroke: 'alt-up', action: 'omo_dequeue', context: 'OmoComposer > Input' },
 ]
+// The textarea binds the bare arrows itself, so on_key_down never hears them; bound deeper, they reach the cards,
+// pickers and menus first (arrowKey) and go on to the textarea when none of them wants the key.
+const ARROWS = ['up', 'down', 'left', 'right'] as const
+const ARROW_KEYS = ARROWS.map((key) => ({ keystroke: key, action: `omo_${key}`, context: 'OmoComposer > Input' }))
 // The TUI's transcript chords (docs/keybindings.md): app.tools.expand, app.thinking.toggle, app.message.copy,
 // tui.altScreen.search, tui.altScreen.previousPrompt and nextPrompt. Herdr binds none of them.
 const TRANSCRIPT_KEYS = {
@@ -208,6 +213,8 @@ export default class OmoTab extends View {
   // Answer-later questions stay folded above the composer until opened, like the TUI's async widget.
   opened = new Set<string>()
   drafts = new Map<string, Draft>()
+  // The card or button the arrow keys reached on the shown request (askChoices); another request starts at its first.
+  askHighlight: { id: string; at: number } | null = null
   // Drafts edited since they last went to omo: request id -> when (flushProgress).
   draftEdits = new Map<string, number>()
   // The cards' text boxes by `<request id>/<question id>`, `<request id>/comment` or `<request id>/editor`.
@@ -387,7 +394,7 @@ export default class OmoTab extends View {
       })
     if (checking()) return
     this.panel.init()
-    cx.bind_keys(QUEUE_KEYS)
+    cx.bind_keys([...QUEUE_KEYS, ...ARROW_KEYS])
     // Opened by homo in place of a shell: the shell's pane goes the moment this view exists, in-process, so the two
     // never show side by side. A parked shell has no pane, so a reloaded copy leaves it be.
     if (this.shell && panes().some((p) => p.terminal === this.shell)) run('terminal.park', { terminal: this.shell })
@@ -1277,11 +1284,12 @@ export default class OmoTab extends View {
     if (this.navPicker) return this.chooseNav(this.navRows()[this.navPicker.at], cx)
     if (this.messageEdit && this.socket) return this.saveEdit(message, cx)
     const images = this.attachments.map((a) => a.image)
-    // Enter on an empty composer opens a folded question, as in the TUI.
+    // Enter on an empty composer opens a folded question, as in the TUI, and picks the highlighted card or button.
     if (!message && !images.length && this.ask && this.folded(this.ask)) {
       this.opened.add(this.ask.id)
       return cx.notify()
     }
+    if (!message && !images.length && this.ask && this.askChoices(this.ask)) return this.pickAsk(this.ask, cx)
     if ((!message && !images.length) || !this.socket) return
     const option = this.pickerRows()[this.menuAt] ?? this.fillRows()?.[this.menuAt]
     if (option) return option.pick(cx)
@@ -1679,9 +1687,9 @@ export default class OmoTab extends View {
     if (!this.navPicker) return
     if (e.key === 'down' && count) this.navPicker.at = (this.navPicker.at + 1) % count
     else if (e.key === 'up' && count) this.navPicker.at = (this.navPicker.at + count - 1) % count
-    else if (e.key === 'escape') this.navPicker = null
-    else return
+    else if (e.key !== 'escape') return
     cx.stop_propagation()
+    if (e.key === 'escape') return this.closeNav(cx)
     cx.notify()
   }
 
@@ -1863,12 +1871,20 @@ export default class OmoTab extends View {
   }
 
   composerKey(e: KeyEvent, cx: Context) {
-    if (this.picker || this.searching || e.keystroke === 'ctrl-r' || this.menuRows().length) return this.menuKey(e, cx)
+    if (this.navPicker || this.picker || this.searching || e.keystroke === 'ctrl-r' || this.menuRows().length)
+      return this.menuKey(e, cx)
     if (e.keystroke === 'escape' && this.editing) this.cancelEdit(cx)
     // History would replace a queued message being edited.
     else if (this.editing || !this.browseHistory(e)) return
     cx.stop_propagation()
     cx.notify()
+  }
+
+  // A handler that takes the key stops it; otherwise it carries on to the textarea's own binding.
+  arrowKey(key: (typeof ARROWS)[number], cx: Context) {
+    cx.propagate()
+    const e = { key, keystroke: key, modifiers: {} } as KeyEvent
+    if (!this.askKey(e, cx)) this.composerKey(e, cx)
   }
 
   answer(response: AnswerResponse, cx: Context) {
@@ -1987,18 +2003,75 @@ export default class OmoTab extends View {
   }
 
   // The TUI's question keys: alt-down shows the next pending request from an empty composer, alt-up or alt-a opens
-  // the shown one, and escape folds an opened answer-later question again.
-  askKey(e: KeyEvent, cx: Context) {
+  // the shown one, and escape folds an opened answer-later question again. From an empty composer the arrows step
+  // through the shown card's choices (Enter picks, in submit) and escape dismisses it. True when the key was taken.
+  askKey(e: KeyEvent, cx: Context): boolean {
     const ask = this.ask
-    if (!ask || this.editing || this.messageEdit || this.picker || this.navPicker || this.menuRows().length) return
-    const alt = e.modifiers.alt && !e.modifiers.platform && !e.modifiers.control
-    if (alt && e.key === 'down' && !this.input.value().trim()) this.cycleAsk(1)
+    if (!ask || this.editing || this.messageEdit || this.picker || this.navPicker || this.menuRows().length)
+      return false
+    const mods = e.modifiers
+    const alt = mods.alt && !mods.platform && !mods.control
+    const bare = !mods.alt && !mods.platform && !mods.control && !mods.shift
+    const empty = !this.input.value().trim()
+    const count = this.askChoices(ask)
+    const step = { up: -1, left: -1, down: 1, right: 1 }[e.key as string]
+    if (alt && e.key === 'down' && empty) this.cycleAsk(1)
     else if (alt && (e.key === 'up' || e.key === 'a')) this.opened.add(ask.id)
     else if (e.key === 'escape' && ask.method === 'question' && !ask.waitForAnswer && this.opened.has(ask.id))
       this.opened.delete(ask.id)
-    else return
+    else if (bare && empty && step && count)
+      this.askHighlight = { id: ask.id, at: (this.highlighted(ask) + step + count) % count }
+    else if (bare && empty && e.key === 'escape' && !this.folded(ask)) this.answer({ cancelled: true }, cx)
+    else return false
     cx.stop_propagation()
     cx.notify()
+    return true
+  }
+
+  // What the arrow keys step through on the shown request: Yes and No, a select's options, or every question's
+  // options followed by Submit.
+  askChoices(ask: Ask): number {
+    if (this.folded(ask)) return 0
+    if (ask.method === 'confirm') return 2
+    if (ask.method === 'select') return ask.options.length
+    if (ask.method === 'question') return ask.questions.reduce((n, q) => n + q.options.length, 0) + 1
+    return 0
+  }
+
+  highlighted(ask: Ask): number {
+    return this.askHighlight?.id === ask.id ? this.askHighlight.at : 0
+  }
+
+  // Enter on the highlighted choice does what its click does; picking a single-select option moves on to the next
+  // question, then to Submit.
+  pickAsk(ask: Ask, cx: Context) {
+    const at = this.highlighted(ask)
+    if (ask.method === 'confirm') return this.answer({ confirmed: at === 0 }, cx)
+    if (ask.method === 'select') return this.answer({ value: ask.options[at]! }, cx)
+    if (ask.method !== 'question') return
+    let first = 0
+    for (const q of ask.questions) {
+      const option = q.options[at - first]
+      first += q.options.length
+      if (!option) continue
+      if (this.toggleOption(ask, q, option.label, cx) && !q.multiSelect) this.askHighlight = { id: ask.id, at: first }
+      return
+    }
+    this.submitQuestion(ask, cx)
+  }
+
+  // Picks or unpicks an option, as a click on its card does. True when it is now picked.
+  toggleOption(ask: QuestionAsk, q: QuestionSpec, label: string, cx: Context): boolean {
+    const draft = this.drafts.get(ask.id)
+    if (!draft) return false
+    const current = draft.picked[q.id] ?? []
+    const picked = current.includes(label)
+    if (!q.multiSelect) draft.picked[q.id] = picked ? [] : [label]
+    else if (picked) draft.picked[q.id] = current.filter((l) => l !== label)
+    else draft.picked[q.id] = [...current, label]
+    this.draftEdits.set(ask.id, Date.now())
+    cx.notify()
+    return !picked
   }
 
   // Read from the last layout, before new rows land. Growing content never moves the offset back, so a smaller one away
@@ -3112,6 +3185,7 @@ export default class OmoTab extends View {
 
   question(t: Theme, ask: Ask) {
     const aside = this.askAside(t, ask)
+    const at = this.highlighted(ask)
     switch (ask.method) {
       case 'confirm':
         return askPanel(
@@ -3121,13 +3195,15 @@ export default class OmoTab extends View {
             div().text_color(t.muted).child(plain('omo-ask-message', ask.message)),
           ],
           [
-            button(t, 'omo-yes', 'Yes', 'primary', (_e, cx) => this.answer({ confirmed: true }, cx)),
-            button(t, 'omo-no', 'No', 'plain', (_e, cx) => this.answer({ confirmed: false }, cx)),
+            button(t, 'omo-yes', 'Yes', 'primary', (_e, cx) => this.answer({ confirmed: true }, cx), at === 0),
+            button(t, 'omo-no', 'No', 'plain', (_e, cx) => this.answer({ confirmed: false }, cx), at === 1),
+            div().flex_1(),
+            keyHint(t, '←→ choose · ⏎ pick · esc dismiss'),
           ],
           { aside },
         )
       case 'select':
-        if (ask.toolCallId) return this.permission(t, ask, aside)
+        if (ask.toolCallId) return this.permission(t, ask, aside, at)
         return askPanel(
           t,
           [
@@ -3136,13 +3212,17 @@ export default class OmoTab extends View {
               .gap(6)
               .children(
                 ask.options.map((option, o) =>
-                  optionCard(t, `omo-opt-${o}`, o, option, undefined, false, false).on_click((_e, cx) =>
+                  optionCard(t, `omo-opt-${o}`, o, option, undefined, false, false, at === o).on_click((_e, cx) =>
                     this.answer({ value: option }, cx),
                   ),
                 ),
               ),
           ],
-          [button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx))],
+          [
+            button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx)),
+            div().flex_1(),
+            keyHint(t, '↑↓ choose · ⏎ pick · esc dismiss'),
+          ],
           { aside },
         )
       case 'input':
@@ -3220,7 +3300,7 @@ export default class OmoTab extends View {
   }
 
   // A permission prompt for a tool call: what is asked for, by which call, and its choices as buttons.
-  permission(t: Theme, ask: Extract<Ask, { method: 'select' }>, aside: Element) {
+  permission(t: Theme, ask: Extract<Ask, { method: 'select' }>, aside: Element, at: number) {
     const { permission, details } = permissionParts(ask.title)
     const tool = this.tools.get(ask.toolCallId!)
     return askPanel(
@@ -3255,11 +3335,20 @@ export default class OmoTab extends View {
             ]
           : []),
       ],
-      ask.options.map((option, o) =>
-        button(t, `omo-permission-${o}`, option, o === 0 ? 'primary' : 'plain', (_e, cx) =>
-          this.answer({ value: option }, cx),
+      [
+        ...ask.options.map((option, o) =>
+          button(
+            t,
+            `omo-permission-${o}`,
+            option,
+            o === 0 ? 'primary' : 'plain',
+            (_e, cx) => this.answer({ value: option }, cx),
+            at === o,
+          ),
         ),
-      ),
+        div().flex_1(),
+        keyHint(t, '←→ choose · ⏎ pick · esc dismiss'),
+      ],
       { label: 'PERMISSION REQUIRED', border: t.blocked, aside },
     )
   }
@@ -3308,10 +3397,14 @@ export default class OmoTab extends View {
     const answered = Object.keys(draftAnswers(draft)).length
     const ready = answered > 0 || draft.comment.trim().length > 0
     const comment = this.fields.get(`${ask.id}/comment`)
+    const at = this.highlighted(ask)
+    let first = 0
     return askPanel(
       t,
       [
         ...ask.questions.map((q, qi) => {
+          const start = first
+          first += q.options.length
           const current = draft.picked[q.id] ?? []
           const own = this.fields.get(`${ask.id}/${q.id}`)
           return v_flex()
@@ -3338,13 +3431,8 @@ export default class OmoTab extends View {
                       option.description,
                       picked,
                       current.length > 0,
-                    ).on_click((_e, cx) => {
-                      if (!q.multiSelect) draft.picked[q.id] = picked ? [] : [option.label]
-                      else if (picked) draft.picked[q.id] = current.filter((l) => l !== option.label)
-                      else draft.picked[q.id] = [...current, option.label]
-                      this.draftEdits.set(ask.id, Date.now())
-                      cx.notify()
-                    })
+                      at === start + o,
+                    ).on_click((_e, cx) => this.toggleOption(ask, q, option.label, cx))
                   }),
                 ),
             )
@@ -3353,7 +3441,14 @@ export default class OmoTab extends View {
         ...(comment ? [fieldBox(t, comment)] : []),
       ],
       [
-        button(t, 'omo-answer', 'Submit', ready ? 'primary' : 'disabled', (_e, cx) => this.submitQuestion(ask, cx)),
+        button(
+          t,
+          'omo-answer',
+          'Submit',
+          ready ? 'primary' : 'disabled',
+          (_e, cx) => this.submitQuestion(ask, cx),
+          at === first,
+        ),
         button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx)),
         ...(ask.waitForAnswer
           ? []
@@ -3368,6 +3463,7 @@ export default class OmoTab extends View {
           .text_size(sized(11))
           .text_color(t.dim)
           .child(ready && answered < ask.questions.length ? `${ask.questions.length - answered} left unanswered` : ''),
+        keyHint(t, '↑↓ choose · ⏎ pick · esc dismiss'),
       ],
       { label: ask.waitForAnswer ? 'OMO IS ASKING' : 'OMO ASKS · ANSWER WHEN READY', aside },
     )
@@ -3383,14 +3479,17 @@ export default class OmoTab extends View {
           .key_context('OmoComposer')
           .on_action(keyAction(COPY), (_e, cx) => this.copy(cx))
           .on_action('omo_follow_up', (_e, cx) => this.submit(cx, true))
+          .on_action('omo_up', (_e, cx) => this.arrowKey('up', cx))
+          .on_action('omo_down', (_e, cx) => this.arrowKey('down', cx))
+          .on_action('omo_left', (_e, cx) => this.arrowKey('left', cx))
+          .on_action('omo_right', (_e, cx) => this.arrowKey('right', cx))
           .on_action('omo_dequeue', (_e, cx) => (this.ask ? this.openAsk(cx) : this.restoreQueue(cx))),
       ),
     )
     return composer
       .gap(6)
       .on_key_down((e, cx) => {
-        this.composerKey(e, cx)
-        this.askKey(e, cx)
+        if (!this.askKey(e, cx)) this.composerKey(e, cx)
       })
       .when(items.length > 0 || this.searching, (el) => el.child(this.commandMenu(t, items)))
       .when(this.attachments.length > 0, (el) => el.child(this.attachmentRow(t)))
@@ -4143,12 +4242,18 @@ function tint(color: `#${string}`, alpha = '1f'): `#${string}` {
   return `${color.slice(0, 7)}${alpha}` as `#${string}`
 }
 
+function keyHint(t: Theme, text: string) {
+  return div().flex_none().text_size(sized(11)).text_color(t.dim).child(text)
+}
+
 export function button(
   t: Theme,
   id: string,
   label: string,
   kind: 'primary' | 'plain' | 'disabled' | 'small',
   onClick: (event: ClickEvent, cx: Context) => void,
+  // Reached with the arrow keys, so Enter would press it.
+  active = false,
 ): NativeElement {
   const el = h_flex()
     .id(id)
@@ -4161,11 +4266,15 @@ export function button(
     .font_medium()
     .border(1)
     .child(label)
-  if (kind === 'disabled') return el.bg(t.hover).border_color(t.hover).text_color(t.dim)
+  if (kind === 'disabled')
+    return el
+      .bg(t.hover)
+      .border_color(active ? t.foreground : t.hover)
+      .text_color(t.dim)
   return el
     .cursor_pointer()
     .bg(kind === 'primary' ? t.accent : t.raised)
-    .border_color(kind === 'primary' ? t.accent : t.border)
+    .border_color(active ? t.foreground : kind === 'primary' ? t.accent : t.border)
     .text_color(kind === 'primary' ? t.accent_foreground : t.foreground)
     .hover((s) => s.opacity(0.85))
     .on_click(onClick)
@@ -4180,6 +4289,8 @@ export function optionCard(
   description: string | undefined,
   picked: boolean,
   anyPicked: boolean,
+  // Reached with the arrow keys, so Enter would pick it.
+  active = false,
 ) {
   return h_flex()
     .id(id)
@@ -4190,10 +4301,10 @@ export function optionCard(
     .items_start()
     .min_w_0()
     .cursor_pointer()
-    .bg(picked ? t.selected : t.raised)
+    .bg(picked ? t.selected : active ? t.hover : t.raised)
     .border(1)
-    .border_color(picked ? t.accent : t.border)
-    .when(anyPicked && !picked, (el) => el.opacity(0.55))
+    .border_color(picked || active ? t.accent : t.border)
+    .when(anyPicked && !picked && !active, (el) => el.opacity(0.55))
     .hover((s) => s.border_color(t.accent))
     .child(
       div()
