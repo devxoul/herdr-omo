@@ -9,7 +9,7 @@ import type { Socket } from 'net'
 import { h_flex, ScrollHandle, Textarea, TextareaState, TextView, v_flex } from 'gpui-base'
 import type { TextViewElement, TextViewSelection } from 'gpui-base'
 import { div, View } from 'gpui-kit'
-import type { AsyncContext, ClickEvent, Context, Element, KeyEvent, NativeElement } from 'gpui-kit'
+import type { AsyncContext, ClickEvent, Context, Element, Entity, KeyEvent, NativeElement } from 'gpui-kit'
 import {
   checking,
   commands,
@@ -71,7 +71,9 @@ type Theme = Record<string, `#${string}`>
 
 let font = { family: 'JetBrains Mono', size: 14 }
 // The rendering view's selection handler, set per render like `font`, for the TextViews that render builds.
-let onSelect = (_view: string, _selection: TextViewSelection | null) => {}
+let onSelect = (_view: string, _selection: TextViewSelection | null, _cx: Context) => {}
+// The rendering view's theme, for the retained prose views (ProseBlock), which render on their own.
+let currentTheme: Theme = {}
 // The rendering view's prose layout, set per render like `font`: each prose block's size by id, the font's character
 // widths once measured, and the lines laid out per block. A block is numbered by its transcript row and its place in
 // it (row * 1000 + n), so rows left out of a render (OmoTab.rows) don't renumber the others' selection positions.
@@ -140,6 +142,9 @@ export default class OmoTab extends View {
   // reaches the input rather than the TextView; the composer copies this instead.
   selection: { view: string; text: string } | null = null
   proseSizes = new Map<string, { width: number; height: number }>()
+  // Prose blocks whose last draw wasn't final: drawn plainly before their width or the font was measured, or wrapped at
+  // a width they no longer have. A row holding one isn't its final height yet (rows).
+  pendingProse = new Set<string>()
   // The selection in the tab's own prose (selection.ts), as dragged: where it started and where the pointer is.
   proseSelection: { anchor: Pos; focus: Pos } | null = null
   dragging = false
@@ -147,7 +152,7 @@ export default class OmoTab extends View {
   prosePress: { x: number; y: number } | null = null
   proseBlocks = new Map<number, Line[]>()
   // Each transcript row's height in logical px, and the width and scroll offset they were laid out at (rows).
-  rowHeights = new Map<string, { height: number; at: number }>()
+  rowHeights = new Map<string, number>()
   rowsWidth = 0
   rowsOffset = 0
   proseLayouts = new Map<
@@ -155,6 +160,12 @@ export default class OmoTab extends View {
     { text: string; runs: Run[][]; lines: { maxWidth: number; chars: Widths; lines: Line[] } | null }
   >()
   chars: (Widths & { font: string }) | null = null
+  // Finished reply blocks as retained views by row key (syncRetained), and the look they last drew with.
+  retained = new Map<string, { entity: Entity; props: ProseProps }>()
+  // What the last render wants retained, by row key: props to make or update a view with, null to release one.
+  toRetain = new Map<string, ProseProps | null>()
+  look = ''
+  retainedLook = ''
   // Each text block's markdown blocks (markdown.ts), kept until its text changes.
   markdownCache = new Map<string, { text: string; blocks: MarkdownBlock[] }>()
 
@@ -193,6 +204,8 @@ export default class OmoTab extends View {
     focusIfShown()
     cx.timer.after(600, focusIfShown)
     cx.timer.every(200, (cx) => {
+      this.syncRetained(cx)
+      this.refreshRetained(cx)
       this.followPaneFocus(cx)
       this.scrolled(cx)
       this.syncTabName()
@@ -232,10 +245,10 @@ export default class OmoTab extends View {
     cx.stop_propagation()
   }
 
-  select(view: string, selection: TextViewSelection | null) {
+  select(view: string, selection: TextViewSelection | null, cx: Context) {
     if (selection) {
       this.selection = { view, text: selection.text }
-      this.proseSelection = null
+      this.selectProse(null, cx)
     } else if (this.selection?.view === view) this.selection = null
   }
 
@@ -244,36 +257,83 @@ export default class OmoTab extends View {
     const runs = this.proseBlocks.get(block)?.[pos.line]?.runs ?? []
     if (clicks >= 2) {
       const [from, to] = clicks === 2 ? wordAt(runs, pos.col) : [0, Array.from(runs.map((r) => r.text).join('')).length]
-      this.selectProse({ ...pos, col: from }, { ...pos, col: to })
+      this.selectProse({ anchor: { ...pos, col: from }, focus: { ...pos, col: to } }, cx)
     } else {
-      this.selectProse(pos, pos)
+      this.selectProse({ anchor: pos, focus: pos }, cx)
       this.dragging = true
     }
-    cx.notify()
   }
 
   dragProse(focus: Pos, cx: Context) {
     if (!this.proseSelection) return
     const { anchor, focus: last } = this.proseSelection
     if (last.block === focus.block && last.line === focus.line && last.col === focus.col) return
-    this.selectProse(anchor, focus)
+    this.selectProse({ anchor, focus }, cx)
+  }
+
+  // Sets the prose selection and redraws what shows it: this view, and the retained blocks it covered or now covers.
+  selectProse(next: { anchor: Pos; focus: Pos } | null, cx: Context) {
+    const rows = [this.proseSelection, next].flatMap((s) => (s ? [s.anchor.block, s.focus.block] : []))
+    this.proseSelection = next
+    const [start, end] = next ? ordered(next.anchor, next.focus) : [null, null]
+    const text = start && end ? selectedText(this.proseBlocks, start, end) : ''
+    if (text) this.selection = { view: 'omo-prose', text }
+    else if (this.selection?.view === 'omo-prose') this.selection = null
+    if (rows.length) {
+      const [low, high] = [Math.min(...rows), Math.max(...rows)].map((b) => Math.floor(b / 1000))
+      for (const view of this.retained.values())
+        if (view.props.row >= low! && view.props.row <= high!) cx.notify(view.entity)
+    }
     cx.notify()
   }
 
-  selectProse(anchor: Pos, focus: Pos) {
-    this.proseSelection = { anchor, focus }
-    const [start, end] = ordered(anchor, focus)
-    const text = selectedText(this.proseBlocks, start, end)
-    if (text) this.selection = { view: 'omo-prose', text }
-    else if (this.selection?.view === 'omo-prose') this.selection = null
+  // A press anywhere else in the tab drops the prose selection.
+  pressTab(position: { x: number; y: number }, cx: Context) {
+    const onProse = this.prosePress?.x === position.x && this.prosePress.y === position.y
+    if (!onProse && this.proseSelection) this.selectProse(null, cx)
   }
 
-  // A press anywhere else in the tab drops the prose selection.
-  pressTab(position: { x: number; y: number }) {
-    const onProse = this.prosePress?.x === position.x && this.prosePress.y === position.y
-    if (onProse || !this.proseSelection) return
-    this.proseSelection = null
-    if (this.selection?.view === 'omo-prose') this.selection = null
+  // A reply's finished markdown blocks as retained views (ProseBlock): a render of the tab places them without
+  // rebuilding their lines, and one redraws only when its block, its width, a selection over it or the look changes.
+  // GPUI makes them only outside render, so a render queues what it built (retain) and this makes or updates them;
+  // only blocks that were on or near the screen get one, as the rest of the transcript is never built.
+  syncRetained(cx: Context) {
+    if (!this.toRetain.size) return
+    for (const [key, props] of this.toRetain) {
+      const current = this.retained.get(key)
+      if (!props) {
+        current?.entity.release()
+        this.retained.delete(key)
+      } else if (!current) this.retained.set(key, { entity: newView(cx, ProseBlock, props), props })
+      else {
+        current.props = props
+        current.entity.set_props(props)
+      }
+    }
+    this.toRetain.clear()
+    cx.notify()
+  }
+
+  // The retained blocks read the look from the tab (currentTheme, font, measured characters) when they render, so a
+  // change to it redraws them all.
+  refreshRetained(cx: Context) {
+    if (this.retainedLook === this.look) return
+    this.retainedLook = this.look
+    for (const view of this.retained.values()) cx.notify(view.entity)
+  }
+
+  // Queues a view for a block this render built, made outside render (syncRetained).
+  retain(key: string, props: () => ProseProps) {
+    if (!this.toRetain.has(key)) this.toRetain.set(key, props())
+  }
+
+  parsedMarkdown(id: string, text: string): MarkdownBlock[] {
+    let parsed = this.markdownCache.get(id)
+    if (parsed?.text !== text) {
+      parsed = { text, blocks: markdownBlocks(text) }
+      this.markdownCache.set(id, parsed)
+    }
+    return parsed.blocks
   }
 
   // Runs what keys.json binds to the chord, as Herdr would: `mod:omo` over `global`, an app command (`name`, or
@@ -370,6 +430,10 @@ export default class OmoTab extends View {
     this.proseSelection = null
     this.proseLayouts.clear()
     this.markdownCache.clear()
+    this.pendingProse.clear()
+    for (const view of this.retained.values()) view.entity.release()
+    this.retained.clear()
+    this.toRetain.clear()
     this.proseBlocks.clear()
     this.rowHeights.clear()
     this.clearRunning()
@@ -762,7 +826,8 @@ export default class OmoTab extends View {
   render() {
     const t = textColors(theme() as Theme, this.omoTheme)
     font = terminalFont()
-    onSelect = (view, selection) => this.select(view, selection)
+    onSelect = (view, selection, cx) => this.select(view, selection, cx)
+    currentTheme = t
     const fontKey = `${font.family} ${font.size}`
     measured = {
       view: this,
@@ -772,6 +837,7 @@ export default class OmoTab extends View {
       row: 0,
       local: 0,
     }
+    this.look = `${fontKey}|${measured.chars ? 'measured' : ''}|${JSON.stringify(t)}`
     const rows = this.rows(t)
     this.trackScroll()
     if (this.pinned) {
@@ -789,7 +855,7 @@ export default class OmoTab extends View {
         .line_height(1.55)
         // A click anywhere in the GUI (not just on the input) gives the input the keyboard, as a terminal pane would.
         // On release, so it lands after Herdr's own handling of the press and after a click or text selection ends.
-        .on_mouse_down('left', (e) => this.pressTab(e.position))
+        .on_mouse_down('left', (e, cx) => this.pressTab(e.position, cx))
         .on_window_mouse_up('left', () => (this.dragging = false))
         .on_mouse_up('left', () => this.input.focus())
         .child(
@@ -883,38 +949,39 @@ export default class OmoTab extends View {
     const rows: Element[] = []
     // Only rows within a screen of the view are built; the rest keep their measured height as an empty spacer, so the
     // scroll position holds. A spacer must match the row exactly or the content shifts and rows at the window's edge
-    // flip between the two, so only a height that held for a while counts: a row's first frames (prose before its
-    // width is known, a resize) aren't its final size. Past a row never measured, positions are unknown, so nothing
-    // after it is left out. A width change remeasures every row. Offsets are logical px, sizes window px.
+    // flip between the two, so a row whose prose hasn't drawn its final lines yet (pendingProse) is never left out:
+    // its measured height isn't its size. Past a row never measured, positions are unknown, so nothing after it is
+    // left out. A width change remeasures every row. Offsets are logical px, sizes window px.
     const zoom = (settings().zoom as number | undefined) ?? 1
     const offset = this.scroll.offset().y
     const viewport = this.scroll.viewport_size()
-    const now = Date.now()
+    const pending = [...this.pendingProse]
     if (Math.abs(viewport.width - this.rowsWidth) >= 0.5) this.rowHeights.clear()
     this.rowsWidth = viewport.width
     this.rowsOffset = offset
     let y = 0
     let positioned = true
-    const place = (key: string, build: () => NativeElement | null) => {
-      const measuredRow = this.rowHeights.get(key)
-      const height = measuredRow?.height
-      const settled = measuredRow !== undefined && now - measuredRow.at > ROW_SETTLE_MS
+    const place = (key: string, number: number, build: () => NativeElement | null, retained = false) => {
+      const height = this.rowHeights.get(key)
+      const prose = `md-${key.slice('row-'.length)}`
+      const settled = !pending.some((id) => id === prose || id.startsWith(`${prose}-`))
       const away = height !== undefined && (y + height < offset - viewport.height || y > offset + 2 * viewport.height)
       if (positioned && settled && away) {
-        rows.push(div().h(height!))
+        // flex_none: in the transcript's flex column an empty element would shrink away to nothing.
+        rows.push(div().flex_none().h(height!))
         y += height!
         return
       }
       if (height === undefined) positioned = false
-      measured.row = rows.length
+      measured.row = number
       measured.local = 0
-      for (const block of this.proseBlocks.keys())
-        if (Math.floor(block / 1000) === rows.length) this.proseBlocks.delete(block)
+      // A retained block keeps the lines it registered when it last rendered.
+      if (!retained)
+        for (const block of this.proseBlocks.keys())
+          if (Math.floor(block / 1000) === number) this.proseBlocks.delete(block)
       const row = build()
       if (!row) return
-      rows.push(
-        row.id(key).on_size_change((size) => this.rowHeights.set(key, { height: size.height / zoom, at: Date.now() })),
-      )
+      rows.push(row.id(key).on_size_change((size) => this.rowHeights.set(key, size.height / zoom)))
       y += height ?? 0
     }
     let tools: Tool[] = []
@@ -922,7 +989,7 @@ export default class OmoTab extends View {
     const flush = () => {
       const group = tools
       if (group.length)
-        place(`row-tools-${toolsAt}`, () =>
+        place(`row-tools-${toolsAt}`, rowNumber(toolsAt), () =>
           column()
             .pt(12)
             .child(this.toolGroup(t, group, toolsAt)),
@@ -937,29 +1004,55 @@ export default class OmoTab extends View {
       flush()
       // A reply's blocks are rows of their own, so a long reply is left out by the screenful too.
       if (item.kind === 'assistant') {
+        const lastText = item.blocks.map((b) => b?.type).lastIndexOf('text')
+        // The first block's gap is the reply's, by position, so a block left out doesn't change the next one's height.
         let first = true
         const gap = () => {
           const pt = first ? (i === 0 ? 24 : 16) : 10
           first = false
-          return column().pt(pt)
+          return () => column().pt(pt)
         }
         item.blocks.forEach((block, b) => {
           if (!block?.text.trim()) return
-          if (block.type === 'thinking')
-            return place(`row-${i}-${b}`, () => gap().child(this.thinking(t, block, `think-${i}-${b}`)))
-          const id = `md-${i}-${b}`
-          let parsed = this.markdownCache.get(id)
-          if (parsed?.text !== block.text) {
-            parsed = { text: block.text, blocks: markdownBlocks(block.text) }
-            this.markdownCache.set(id, parsed)
+          if (block.type === 'thinking') {
+            const row = gap()
+            return place(`row-${i}-${b}`, rowNumber(i, b), () =>
+              row().child(this.thinking(t, block, `think-${i}-${b}`)),
+            )
           }
-          parsed.blocks.forEach((md, k) =>
-            place(`row-${i}-${b}-${k}`, () => gap().child(markdownBlock(t, `${id}-${k}`, md))),
-          )
+          const id = `md-${i}-${b}`
+          const parsed = this.parsedMarkdown(id, block.text)
+          const streaming = item === this.assistant
+          parsed.forEach((md, k) => {
+            const key = `row-${i}-${b}-${k}`
+            const row = gap()
+            const retained = this.retained.get(key)
+            const number = rowNumber(i, b, k)
+            const tail = streaming && b === lastText && k === parsed.length - 1
+            // Blocks of a finished reply don't change, so only the streaming one's are compared.
+            const props = () => ({ id: `${id}-${k}`, row: number, block: md, json: JSON.stringify(md) })
+            if (retained && streaming && (tail || retained.props.json !== JSON.stringify(md)))
+              this.toRetain.set(key, tail ? null : props())
+            const drawn = retained && !tail ? retained.entity : null
+            place(
+              key,
+              number,
+              () => {
+                if (!retained && !tail) this.retain(key, props)
+                return row().child(drawn ?? markdownBlock(t, `${id}-${k}`, md))
+              },
+              Boolean(drawn),
+            )
+          })
+          // A streaming reply's text can split into fewer blocks than it had a moment ago.
+          if (streaming)
+            for (const key of this.retained.keys())
+              if (key.startsWith(`row-${i}-${b}-`) && Number(key.slice(`row-${i}-${b}-`.length)) >= parsed.length)
+                this.toRetain.set(key, null)
         })
         return
       }
-      place(`row-${i}`, () => {
+      place(`row-${i}`, rowNumber(i), () => {
         const row = this.item(t, item, i)
         return (
           row &&
@@ -1505,8 +1598,6 @@ function isLight(color: `#${string}`): boolean {
 }
 
 const HEADING_SIZES = [20, 17, 15, 13.5, 13, 13]
-// How long a transcript row's height must hold before a spacer may stand in for it (OmoTab.rows).
-const ROW_SETTLE_MS = 400
 
 // A markdown block laid out in omo's markdown colors (markdown.ts, inline.ts). Tables stay selectable TextView text.
 function markdownBlock(t: Theme, key: string, block: MarkdownBlock): NativeElement {
@@ -1593,8 +1684,13 @@ function prose(
     .on_size_change((next, cx) => {
       const widthChanged = Math.abs((sizes.get(id)?.width ?? -1) - next.width) >= 0.5
       sizes.set(id, next)
-      if (widthChanged) cx.notify()
+      if (!widthChanged) return
+      view?.pendingProse.add(id)
+      cx.notify()
     })
+  const final = Boolean(size && chars && view)
+  if (final) view!.pendingProse.delete(id)
+  else view?.pendingProse.add(id)
   if (!size || !chars || !view)
     return box.child(
       div()
@@ -1697,7 +1793,39 @@ function plain(id: string, text: string) {
 }
 
 function selectable(id: string, view: TextViewElement) {
-  return view.selectable(true).on_selection_change((selection) => onSelect(id, selection))
+  return view.selectable(true).on_selection_change((selection, cx) => onSelect(id, selection, cx))
+}
+
+// A transcript row's number, from its item, block and markdown block: its order in the transcript, whichever rows a
+// render builds. A prose block in it is numbered row * 1000 + its place (measured).
+function rowNumber(item: number, block = 0, markdown = 0): number {
+  return item * 1_000_000 + block * 10_000 + markdown
+}
+
+type ProseProps = { id: string; row: number; block: MarkdownBlock; json: string }
+
+// `cx.new`: gpui-kit.d.ts declares it as `new(...)`, which TypeScript reads as a construct signature, not a method.
+function newView(cx: Context, Class: typeof View, props: object): Entity {
+  return (cx as unknown as { new: (Class: typeof View, props: object) => Entity }).new(Class, props)
+}
+
+// A finished markdown block of a reply, retained (OmoTab.syncRetained).
+class ProseBlock extends View {
+  p!: ProseProps
+
+  init(props: unknown) {
+    this.p = props as ProseProps
+  }
+
+  update(props: unknown) {
+    this.p = props as ProseProps
+  }
+
+  render() {
+    measured.row = this.p.row
+    measured.local = 0
+    return markdownBlock(currentTheme, this.p.id, this.p.block)
+  }
 }
 
 // The theme's color at low alpha, for tinted backgrounds that follow light and dark themes.

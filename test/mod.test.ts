@@ -335,7 +335,7 @@ describe('Herdr keys', () => {
       return passed
     }
 
-    tab.select('md-1-0', { text: 'hello' })
+    tab.select('md-1-0', { text: 'hello' }, cx)
     expect(copy()).toEqual(['stop'])
     expect(clipboard).toBe('hello')
 
@@ -343,8 +343,8 @@ describe('Herdr keys', () => {
     expect(copy()).toEqual(['on'])
 
     range = { start: 0, end: 0 }
-    tab.select('user-0', null)
-    tab.select('md-1-0', null)
+    tab.select('user-0', null, cx)
+    tab.select('md-1-0', null, cx)
     expect(copy()).toEqual(['on'])
   })
 
