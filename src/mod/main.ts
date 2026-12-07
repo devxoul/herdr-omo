@@ -1443,6 +1443,7 @@ export default class OmoTab extends View {
       case 'session':
         this.send({ type: 'get_session_stats', id: 'stats' })
         return true
+      case 'rename':
       case 'name':
         if (!args) return false
         this.send({ type: 'set_session_name', name: args })
@@ -4317,7 +4318,8 @@ const BUILTINS: SlashCommand[] = [
     syntax: 'slash',
   },
   { name: 'session', description: 'Show session stats', source: 'extension', syntax: 'slash' },
-  { name: 'name', description: 'Name this session', source: 'extension', syntax: 'slash' },
+  { name: 'rename', description: 'Rename this session', source: 'extension', syntax: 'slash' },
+  { name: 'name', description: 'Rename this session (alias of /rename)', source: 'extension', syntax: 'slash' },
   { name: 'reload', description: 'Reload extensions, skills and prompts', source: 'extension', syntax: 'slash' },
   { name: 'model', description: 'Switch the model', source: 'extension', syntax: 'slash' },
   { name: 'thinking', description: 'Set the thinking level', source: 'extension', syntax: 'slash' },
@@ -4340,6 +4342,12 @@ const BUILTINS: SlashCommand[] = [
   { name: 'fork', description: 'Start a new session from a previous prompt', source: 'extension', syntax: 'slash' },
   { name: 'clone', description: 'Duplicate the session at the current position', source: 'extension', syntax: 'slash' },
   { name: 'resume', description: 'Resume a different session', source: 'extension', syntax: 'slash' },
+  {
+    name: 'sessions',
+    description: 'Resume a different session (alias of /resume)',
+    source: 'extension',
+    syntax: 'slash',
+  },
   {
     name: 'export',
     description: 'Export the session (HTML, or a .html/.jsonl path)',

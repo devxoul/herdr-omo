@@ -398,6 +398,7 @@ describe('session navigation', () => {
     ['/export session.JSONL', { type: 'export_jsonl', outputPath: 'session.JSONL' }],
     ['/clone', { type: 'clone' }],
     ['/resume', { type: 'prompt', message: '/herdr-omo-sessions' }],
+    ['/sessions', { type: 'prompt', message: '/herdr-omo-sessions' }],
   ])('%s', (input, command) => {
     typed = input
     tab.submit(cx)
@@ -1424,6 +1425,7 @@ describe('submitting', () => {
     ['/compact keep the plan', [{ type: 'compact', customInstructions: 'keep the plan' }]],
     ['/session', [{ type: 'get_session_stats', id: 'stats' }]],
     ['/name release prep', [{ type: 'set_session_name', name: 'release prep' }]],
+    ['/rename release prep', [{ type: 'set_session_name', name: 'release prep' }]],
     ['/reload', [{ type: 'reload' }]],
     ['/name', [{ type: 'prompt', message: '/name' }]],
     ['/model openai/gpt-x', [{ type: 'set_model', provider: 'openai', modelId: 'gpt-x', scope: 'session' }]],
