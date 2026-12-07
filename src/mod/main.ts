@@ -9,7 +9,7 @@ import type { Socket } from 'net'
 import { h_flex, ScrollHandle, Textarea, TextareaState, TextView, v_flex } from 'gpui-base'
 import { div, View } from 'gpui-kit'
 import type { AsyncContext, ClickEvent, Context, Element, KeyEvent, NativeElement } from 'gpui-kit'
-import { checking, exec, home, nextCommand, panes, props, run, setShared, shared, theme } from 'herdr'
+import { checking, commands, exec, home, keys, nextCommand, panes, props, run, setShared, shared, theme } from 'herdr'
 
 import { textOf } from './rpc'
 import type { AnswerResponse, Ask, Command, Content, Event, SessionStats, SlashCommand, StoredMessage } from './rpc'
@@ -18,6 +18,16 @@ const RECOMMENDED = /\s*\(recommended\)\s*/i
 // Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
 const PANES = 'omo.panes'
 const FOLDERS = 'omo.cwd'
+// The textarea's own chords (gpui-base's Input keymap, those with a modifier). Its bindings sit deeper than Herdr's
+// keys.json, so while it has the keyboard it takes any of these Herdr also binds (cmd-] indents instead of agent.next,
+// cmd-shift-up selects instead of space.prev). The composer binds Herdr's ones back, deeper still.
+const TEXTAREA_KEYS = (
+  'shift-backspace ctrl-backspace alt-backspace cmd-backspace shift-delete alt-delete cmd-delete shift-enter ' +
+  'cmd-enter ctrl-enter shift-tab cmd-] cmd-[ shift-left shift-right shift-up shift-down alt-left alt-right ' +
+  'cmd-left cmd-right cmd-up cmd-down shift-home shift-end alt-shift-left alt-shift-right cmd-shift-left ' +
+  'cmd-shift-right cmd-shift-up cmd-shift-down cmd-alt-up cmd-alt-down ctrl-a ctrl-e ctrl-shift-a ctrl-shift-e ' +
+  'ctrl-cmd-space cmd-a cmd-c cmd-x cmd-v cmd-z cmd-shift-z cmd-. cmd-f cmd-shift-f'
+).split(' ')
 
 // theme() resolves every name to a hex color but is typed as plain strings.
 type Theme = Record<string, `#${string}`>
@@ -61,6 +71,7 @@ export default class OmoTab extends View {
   shell: string | null = null
   ownPane: string | null = null
   paneFocused = false
+  herdrKeys: string[] = []
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -84,6 +95,7 @@ export default class OmoTab extends View {
         cx.notify()
       })
     if (checking()) return
+    this.bindHerdrKeys(cx)
     this.ownPane = (shared(PANES) as Record<string, string> | undefined)?.[this.key] ?? null
     this.connect(cx)
     // Opened by homo or a hand-off, the new GUI pane is the focused one; its input claims the pane once focused.
@@ -94,14 +106,43 @@ export default class OmoTab extends View {
     cx.timer.after(600, focusIfShown)
     cx.timer.every(200, () => this.followPaneFocus())
     cx.spawn(async () => {
-      for (;;) {
-        const command = await nextCommand()
-        if (command === 'focus') this.input.focus()
-        // keys.json `mod:omo` sends cmd+t here: a new tab in this session's folder. Every copy hears it; the one
-        // holding the keyboard answers.
-        else if (command === 'new-tab' && this.inputFocused) run('tab.new', { folder: this.cwd })
-      }
+      for (;;) this.command(await nextCommand())
     })
+  }
+
+  command(command: string) {
+    if (command === 'focus') this.input.focus()
+    // keys.json `mod:omo` sends cmd+t here: a new tab in this session's folder. Every copy hears it; the one holding
+    // the keyboard answers.
+    else if (command === 'new-tab' && this.inputFocused) run('tab.new', { folder: this.cwd })
+  }
+
+  // Binds the textarea's chords that keys.json also binds, in the composer, so they reach herdrKey before the
+  // textarea. Bindings are app-wide and outlive this copy; actions are named by TEXTAREA_KEYS index so every copy's
+  // agree, and herdrKey reads keys.json again on each press.
+  bindHerdrKeys(cx: AsyncContext) {
+    const bound = new Set(herdrBindings().map((b) => chord(b.keys)))
+    this.herdrKeys = TEXTAREA_KEYS.filter((k) => bound.has(chord(k)))
+    cx.bind_keys(
+      this.herdrKeys.map((keystroke) => ({ keystroke, action: keyAction(keystroke), context: 'OmoComposer > Input' })),
+    )
+  }
+
+  // Runs what keys.json binds to the chord, as Herdr would: `mod:omo` over `global`, an app command (`name`, or
+  // `name:value` filling its first argument) or one of this mod's commands. Anything else (unbound since, or another
+  // mod's command) goes on to the textarea.
+  herdrKey(keystroke: string, cx: Context) {
+    const matching = herdrBindings().filter((b) => chord(b.keys) === chord(keystroke))
+    const action = (matching.find((b) => b.section === 'mod:omo') ?? matching[0])?.action ?? ''
+    const at = action.indexOf(':')
+    const name = at < 0 ? action : action.slice(0, at)
+    const value = action.slice(at + 1)
+    const command = commands().find((c) => c.name === name)
+    const arg = command?.args[0]?.name
+    if (name.startsWith('omo.')) this.command(name.slice(4))
+    else if (command) run(name, at < 0 || !arg ? {} : { [arg]: arg === 'index' ? Number(value) : value })
+    else return cx.propagate()
+    cx.stop_propagation()
   }
 
   // A mod isn't told its pane id, but while its own input has the keyboard the focused omo pane is this one. The id
@@ -741,7 +782,11 @@ export default class OmoTab extends View {
 
   composer(t: Theme) {
     const items = this.menu()
-    return v_flex()
+    const composer = this.herdrKeys.reduce(
+      (el, k) => el.on_action(keyAction(k), (_e, cx) => this.herdrKey(k, cx)),
+      v_flex().key_context('OmoComposer'),
+    )
+    return composer
       .gap(6)
       .on_key_down((e, cx) => this.menuKey(e, cx))
       .when(items.length > 0, (el) => el.child(this.commandMenu(t, items)))
@@ -869,6 +914,23 @@ export default class OmoTab extends View {
           .child(div().child(status.text)),
       )
   }
+}
+
+// The keys.json bindings that apply in this mod. `layout:<name>` sections are left out: a mod can't tell which layout
+// shows.
+function herdrBindings() {
+  return keys().filter((b) => b.section === 'global' || b.section === 'mod:omo')
+}
+
+// A chord with its modifiers in one order, so `shift-cmd-up` and `cmd-shift-up` compare equal (`cmd--` keeps its `-`).
+function chord(keys: string): string {
+  const parts = keys.split(/-(?!$)/)
+  const key = parts.pop()!
+  return [...parts.sort(), key].join('-')
+}
+
+function keyAction(keystroke: string): string {
+  return `omo_key_${TEXTAREA_KEYS.indexOf(keystroke)}`
 }
 
 function focusedOmoPane(): string | undefined {

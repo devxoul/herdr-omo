@@ -12,9 +12,18 @@ const outsideHerdr = (names: string[]) =>
       },
     ]),
   )
-mock.module('herdr', () =>
-  outsideHerdr(['checking', 'exec', 'home', 'nextCommand', 'panes', 'props', 'run', 'setShared', 'shared', 'theme']),
-)
+let bindings: { section: string; keys: string; action: string }[] = []
+let ran: [string, unknown][] = []
+mock.module('herdr', () => ({
+  ...outsideHerdr(['checking', 'exec', 'home', 'nextCommand', 'panes', 'props', 'setShared', 'shared', 'theme']),
+  keys: () => bindings,
+  commands: () => [
+    { name: 'agent.next', args: [] },
+    { name: 'pane.go', args: [{ name: 'direction', required: true }] },
+    { name: 'tab.select', args: [{ name: 'index', required: false }] },
+  ],
+  run: (name: string, args: unknown) => ran.push([name, args]),
+}))
 mock.module('gpui-kit', () => ({ ...outsideHerdr(['div']), View: class {} }))
 mock.module('gpui-base', () =>
   outsideHerdr(['h_flex', 'ScrollHandle', 'Textarea', 'TextareaState', 'TextView', 'v_flex']),
@@ -30,6 +39,8 @@ beforeEach(() => {
   tab = new OmoTab()
   sent = []
   typed = ''
+  bindings = []
+  ran = []
   tab.socket = { write: (line: string) => sent.push(JSON.parse(line)) } as never
   tab.input = {
     value: () => typed,
@@ -200,6 +211,63 @@ describe('command menu', () => {
     tab.menuKey({ key: 'tab' } as never, { notify() {}, stop_propagation() {} } as never)
     expect(typed).toBe('/compact ')
     expect(tab.menu()).toEqual([])
+  })
+})
+
+describe('Herdr keys', () => {
+  const press = (keystroke: string) => {
+    const passed: string[] = []
+    tab.herdrKey(keystroke, {
+      stop_propagation: () => passed.push('stop'),
+      propagate: () => passed.push('on'),
+    } as never)
+    return passed
+  }
+
+  test('binds only the textarea chords keys.json also binds, under the composer', () => {
+    bindings = [
+      { section: 'global', keys: 'cmd-]', action: 'agent.next' },
+      { section: 'global', keys: 'shift-cmd-up', action: 'tab.select:1' },
+      { section: 'global', keys: 'cmd-t', action: 'tab.new' },
+      { section: 'terminal', keys: 'cmd-a', action: 'terminal.select_all' },
+    ]
+    let installed: { keystroke: string; context?: string }[] = []
+    tab.bindHerdrKeys({ bind_keys: (b: typeof installed) => (installed = b).length } as never)
+    expect(installed.map((b) => [b.keystroke, b.context])).toEqual([
+      ['cmd-]', 'OmoComposer > Input'],
+      ['cmd-shift-up', 'OmoComposer > Input'],
+    ])
+  })
+
+  test('runs the bound command instead of the textarea', () => {
+    bindings = [
+      { section: 'global', keys: 'cmd-]', action: 'agent.next' },
+      { section: 'global', keys: 'cmd-alt-up', action: 'pane.go:up' },
+      { section: 'global', keys: 'shift-cmd-up', action: 'tab.select:1' },
+    ]
+    expect([...press('cmd-]'), ...press('cmd-alt-up'), ...press('cmd-shift-up')]).toEqual(['stop', 'stop', 'stop'])
+    expect(ran).toEqual([
+      ['agent.next', {}],
+      ['pane.go', { direction: 'up' }],
+      ['tab.select', { index: 1 }],
+    ])
+  })
+
+  test("prefers mod:omo and runs this mod's own commands", () => {
+    tab.cwd = '/path/to/project'
+    tab.inputFocused = true
+    bindings = [
+      { section: 'global', keys: 'cmd-]', action: 'agent.next' },
+      { section: 'mod:omo', keys: 'cmd-]', action: 'omo.new-tab' },
+    ]
+    expect(press('cmd-]')).toEqual(['stop'])
+    expect(ran).toEqual([['tab.new', { folder: '/path/to/project' }]])
+  })
+
+  test('leaves the key to the textarea when nothing here can run it', () => {
+    bindings = [{ section: 'global', keys: 'cmd-[', action: 'other-mod.thing' }]
+    expect([...press('cmd-['), ...press('cmd-]')]).toEqual(['on', 'on'])
+    expect(ran).toEqual([])
   })
 })
 

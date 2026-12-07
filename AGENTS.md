@@ -26,6 +26,7 @@ The user works in their own Herdr window while you develop. Never touch it.
   Drive and inspect it only with that environment set: `herdr-app status`, `herdr-app do ...`,
   `herdr-app check "$HERDR_APP_HOME/mods/omo"`, `herdr-app shot`. These commands pick the window by
   `HERDR_APP_HOME`, so an unset variable means you are talking to the user's window.
+
 - Never use pointer or keyboard automation on the user's display. Use `herdr-app do` and `hc keys|send` against the
   test instance instead.
 - When done, quit the test window and stop only the core you started (`HC_SESSION=herdr-omo-dev hc server stop`), then
