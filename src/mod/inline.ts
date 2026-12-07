@@ -1,11 +1,10 @@
 // Herdr's TextView can't color text, so the tab draws inline markdown itself: styled runs laid out in lines it wraps on
-// its own, which works because the tab's font is monospace and every character's width can be counted.
+// its own from the width of each character, measured in the font it is drawn in.
 export type Run = { text: string; bold?: boolean; italic?: boolean; strike?: boolean; code?: boolean; url?: string }
 type Style = Omit<Run, 'text'>
 
-// Character widths in pixels: a monospace cell, a Hangul syllable and other wide characters (CJK, emoji), each measured
-// in the tab's font because fallback fonts don't draw wide characters at exactly two cells.
-export type Widths = { narrow: number; hangul: number; wide: number }
+// A character's width in pixels as drawn in a run.
+export type Measure = (char: string, run: Run) => number
 
 export function inlineRuns(source: string): Run[] {
   const runs: Run[] = []
@@ -15,7 +14,7 @@ export function inlineRuns(source: string): Run[] {
 
 // Greedy wrapping at spaces. Wide characters may break anywhere, as browsers break CJK and Korean text; a word wider
 // than the line breaks where it overflows. Lines don't start with the space they broke at.
-export function wrapRuns(runs: Run[], maxWidth: number, widths: Widths): Run[][] {
+export function wrapRuns(runs: Run[], maxWidth: number, measure: Measure): Run[][] {
   const lines: Run[][] = []
   let line: Run[] = []
   let used = 0
@@ -30,7 +29,7 @@ export function wrapRuns(runs: Run[], maxWidth: number, widths: Widths): Run[][]
     used = 0
   }
   for (const word of words(runs)) {
-    const width = word.reduce((sum, part) => sum + textWidth(part.text, widths), 0)
+    const width = word.reduce((sum, part) => sum + textWidth(part, measure), 0)
     if (/^\s+$/.test(word[0]!.text)) {
       if (used === 0 && lines.length > 0) continue
       if (used + width > maxWidth) {
@@ -45,7 +44,7 @@ export function wrapRuns(runs: Run[], maxWidth: number, widths: Widths): Run[][]
     }
     for (const part of word)
       for (const char of Array.from(part.text)) {
-        const w = charWidth(char, widths)
+        const w = measure(char, part)
         if (used + w > maxWidth && used > 0) breakLine()
         push({ ...part, text: char })
         used += w
@@ -55,9 +54,9 @@ export function wrapRuns(runs: Run[], maxWidth: number, widths: Widths): Run[][]
   return lines
 }
 
-export function textWidth(text: string, widths: Widths): number {
+export function textWidth(run: Run, measure: Measure): number {
   let width = 0
-  for (const char of Array.from(text)) width += charWidth(char, widths)
+  for (const char of Array.from(run.text)) width += measure(char, run)
   return width
 }
 
@@ -165,11 +164,13 @@ function words(runs: Run[]): Run[][] {
   return words
 }
 
-export function charWidth(char: string, widths: Widths): number {
+// The glyph a character's width is measured by: itself, '' for one that takes no room, and one sample for all Hangul and
+// one for other wide characters (CJK, emoji), which their fonts draw at one width.
+export function glyphOf(char: string): string {
   const code = char.codePointAt(0)!
-  if (/\p{M}|\u200d|[\ufe00-\ufe0f]/u.test(char)) return 0
+  if (/\p{M}|\u200d|[\ufe00-\ufe0f]/u.test(char)) return ''
   if ((code >= 0x1100 && code <= 0x11ff) || (code >= 0x3130 && code <= 0x318f) || (code >= 0xac00 && code <= 0xd7a3))
-    return widths.hangul
+    return '한'
   const wide =
     (code >= 0x2e80 && code <= 0xa4cf && code !== 0x303f) ||
     (code >= 0xf900 && code <= 0xfaff) ||
@@ -178,7 +179,7 @@ export function charWidth(char: string, widths: Widths): number {
     (code >= 0xffe0 && code <= 0xffe6) ||
     (code >= 0x1f300 && code <= 0x1faff) ||
     (code >= 0x20000 && code <= 0x3fffd)
-  return wide ? widths.wide : widths.narrow
+  return wide ? '中' : char
 }
 
 function trimEnd(line: Run[]): Run[] {

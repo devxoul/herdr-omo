@@ -1,9 +1,9 @@
 import { describe, expect, test } from 'bun:test'
 
-import { inlineRuns, wrapRuns } from '../src/mod/inline'
-import type { Run } from '../src/mod/inline'
+import { glyphOf, inlineRuns, wrapRuns } from '../src/mod/inline'
+import type { Measure, Run } from '../src/mod/inline'
 
-const widths = { narrow: 1, hangul: 1.8, wide: 2 }
+const widths: Measure = (char) => ({ 한: 1.8, 中: 2 })[glyphOf(char)] ?? (glyphOf(char) ? 1 : 0)
 const texts = (lines: Run[][]) => lines.map((line) => line.map((run) => run.text).join(''))
 
 describe('inlineRuns', () => {
@@ -45,6 +45,15 @@ describe('wrapRuns', () => {
       'see',
       'code, ok',
     ])
+  })
+
+  test("wraps by each character's width in its face", () => {
+    // given: a proportional font, where i is narrow, m wide, and bold wider still
+    const proportional: Measure = (char, run) => ({ i: 0.5, m: 1.5 })[char as 'i'] ?? 1 + (run.bold ? 0.5 : 0)
+
+    // then
+    expect(texts(wrapRuns([{ text: 'iiii mm' }], 3, proportional))).toEqual(['iiii', 'mm'])
+    expect(texts(wrapRuns([{ text: 'ab ' }, { text: 'cd', bold: true }], 4, proportional))).toEqual(['ab', 'cd'])
   })
 
   test('breaks a word wider than the line', () => {

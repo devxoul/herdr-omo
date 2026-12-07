@@ -27,8 +27,8 @@ import {
   theme,
 } from 'herdr'
 
-import { inlineRuns, wrapRuns } from './inline'
-import type { Run, Widths } from './inline'
+import { glyphOf, inlineRuns, wrapRuns } from './inline'
+import type { Measure, Run } from './inline'
 import { markdownBlocks } from './markdown'
 import type { MarkdownBlock } from './markdown'
 import { textOf, THEME_STATUS } from './rpc'
@@ -69,7 +69,7 @@ const COPY = 'cmd-c'
 // theme() resolves every name to a hex color but is typed as plain strings.
 type Theme = Record<string, `#${string}`>
 
-let font = { family: 'JetBrains Mono', size: 14 }
+let font = { family: 'Geist', mono: 'JetBrains Mono', size: 14 }
 // The rendering view's selection handler, set per render like `font`, for the TextViews that render builds.
 let onSelect = (_view: string, _selection: TextViewSelection | null, _cx: Context) => {}
 // The rendering view's theme, for the retained prose views (ProseBlock), which render on their own.
@@ -80,11 +80,11 @@ let currentTheme: Theme = {}
 let measured: {
   view: OmoTab | null
   sizes: Map<string, { width: number; height: number }>
-  chars: Widths | null
+  glyphs: Glyphs | null
   blocks: Map<number, Line[]>
   row: number
   local: number
-} = { view: null, sizes: new Map(), chars: null, blocks: new Map(), row: 0, local: 0 }
+} = { view: null, sizes: new Map(), glyphs: null, blocks: new Map(), row: 0, local: 0 }
 
 type Block = { type: 'text' | 'thinking'; text: string }
 type Tool = {
@@ -157,9 +157,13 @@ export default class OmoTab extends View {
   rowsOffset = 0
   proseLayouts = new Map<
     string,
-    { text: string; runs: Run[][]; lines: { maxWidth: number; chars: Widths; lines: Line[] } | null }
+    {
+      text: string
+      runs: Run[][]
+      lines: { maxWidth: number; version: number; estimated: boolean; lines: Line[] } | null
+    }
   >()
-  chars: (Widths & { font: string }) | null = null
+  glyphs: Glyphs = { font: '', widths: new Map(), missing: new Set(), version: 0, ready: false }
   // Finished reply blocks as retained views by row key (syncRetained), and the look they last drew with.
   retained = new Map<string, { entity: Entity; props: ProseProps }>()
   // What the last render wants retained, by row key: props to make or update a view with, null to release one.
@@ -205,6 +209,8 @@ export default class OmoTab extends View {
     cx.timer.after(600, focusIfShown)
     cx.timer.every(200, (cx) => {
       this.syncRetained(cx)
+      // A retained block that met a glyph not measured yet; this view draws the measuring.
+      if (this.glyphs.ready && this.glyphs.missing.size) cx.notify()
       this.refreshRetained(cx)
       this.followPaneFocus(cx)
       this.scrolled(cx)
@@ -825,19 +831,21 @@ export default class OmoTab extends View {
 
   render() {
     const t = textColors(theme() as Theme, this.omoTheme)
-    font = terminalFont()
+    font = tabFonts()
     onSelect = (view, selection, cx) => this.select(view, selection, cx)
     currentTheme = t
-    const fontKey = `${font.family} ${font.size}`
+    const fontKey = `${font.family}|${font.mono}|${font.size}`
+    if (this.glyphs.font !== fontKey)
+      this.glyphs = { font: fontKey, widths: new Map(), missing: new Set(PREFILL), version: 0, ready: false }
     measured = {
       view: this,
       sizes: this.proseSizes,
-      chars: this.chars?.font === fontKey ? this.chars : null,
+      glyphs: this.glyphs.ready ? this.glyphs : null,
       blocks: this.proseBlocks,
       row: 0,
       local: 0,
     }
-    this.look = `${fontKey}|${measured.chars ? 'measured' : ''}|${JSON.stringify(t)}`
+    this.look = `${fontKey}|${this.glyphs.ready ? this.glyphs.version : ''}|${JSON.stringify(t)}`
     const rows = this.rows(t)
     this.trackScroll()
     if (this.pinned) {
@@ -874,7 +882,7 @@ export default class OmoTab extends View {
                 .children(rows),
             )
             .when(this.unread(), (el) => el.child(this.newMessages(t)))
-            .when(!measured.chars, (el) => el.child(this.measureChars(fontKey))),
+            .when(this.glyphs.missing.size > 0, (el) => el.child(this.measureGlyphs())),
         )
         .child(
           column()
@@ -889,30 +897,37 @@ export default class OmoTab extends View {
     )
   }
 
-  // Wide characters come from fallback fonts at their own widths, so each kind is measured in the font as drawn.
-  measureChars(fontKey: string) {
-    const sample = { narrow: '0', hangul: '한', wide: '中' } as const
-    const found: Partial<Widths> = {}
+  // Each missing glyph drawn 20 times in its face, unseen; its width is a twentieth of the run's. A space is drawn as a
+  // no-break space, which fonts give the same width, as a run of plain spaces may not keep its own.
+  measureGlyphs() {
+    const glyphs = this.glyphs
     return div()
       .absolute()
       .top(0)
       .left(0)
       .opacity(0)
       .children(
-        (Object.keys(sample) as (keyof Widths)[]).map((kind) =>
-          div()
-            .id(`omo-measure-${kind}`)
-            .absolute()
-            .whitespace_nowrap()
-            .child(sample[kind].repeat(40))
+        [...glyphs.missing].map((key) => {
+          const at = key.indexOf('|')
+          const face = key.slice(0, at) as Face
+          const glyph = key.slice(at + 1)
+          return faced(
+            div()
+              .id(`omo-glyph-${face}-${glyph.codePointAt(0)}`)
+              .absolute()
+              .whitespace_nowrap(),
+            face,
+          )
+            .child((glyph === ' ' ? '\u00a0' : glyph).repeat(20))
             .on_size_change((size, cx) => {
-              found[kind] = size.width / 40
-              if (found.narrow && found.hangul && found.wide) {
-                this.chars = { ...(found as Widths), font: fontKey }
-                cx.notify()
-              }
-            }),
-        ),
+              if (glyphs !== this.glyphs || !glyphs.missing.delete(key)) return
+              glyphs.widths.set(key, size.width / 20)
+              if (glyphs.missing.size) return
+              glyphs.version++
+              glyphs.ready = true
+              cx.notify()
+            })
+        }),
       )
   }
 
@@ -1092,6 +1107,7 @@ export default class OmoTab extends View {
           .child(
             div()
               .max_w(560)
+              .min_w_0()
               .px(14)
               .py(9)
               .rounded(14)
@@ -1215,6 +1231,7 @@ export default class OmoTab extends View {
             .border_t(1)
             .border_color(t.border)
             .text_color(t.tool_output)
+            .font_family(font.mono)
             .text_size(sized(12))
             .line_height(1.45)
             .child(plain(`${id}-result-text`, tool.result!.slice(0, 8000))),
@@ -1504,14 +1521,41 @@ function plainText(s: string): string {
   return out.replace(/\s+/g, ' ').trim()
 }
 
-// Herdr's terminal font (the layout's over settings.json's, else Herdr's own JetBrains Mono 14), so the GUI reads like
-// the TUI. Read once per render; sizes below are as designed at 13px and scale to it.
-function terminalFont() {
+// Herdr's fonts, the layout's over settings.json's, else Herdr's own: the mods' UI font (Geist) for text, and the
+// terminal font (JetBrains Mono 14) for code, a px over the terminal's size, as proportional text reads smaller than
+// monospace at one size. Read once per render; sizes below are as designed at 13px and scale to it.
+function tabFonts() {
   const look = settings()
   return {
-    family: (look.font as string | undefined) ?? 'JetBrains Mono',
-    size: (look.font_size as number | undefined) ?? 14,
+    family: (look.ui_font as string | undefined) ?? 'Geist',
+    mono: (look.font as string | undefined) ?? 'JetBrains Mono',
+    size: ((look.font_size as number | undefined) ?? 14) + 1,
   }
+}
+
+// The faces text is drawn in, each measured on its own (OmoTab.measureGlyphs): the UI font's four and the code font.
+type Face = 'regular' | 'bold' | 'italic' | 'boldItalic' | 'code'
+const FACES: Face[] = ['regular', 'bold', 'italic', 'boldItalic', 'code']
+// Measured before the first wrap, so ordinary text wraps once: printable ASCII and the Hangul and wide samples.
+const PREFILL = FACES.flatMap((face) =>
+  [...Array.from({ length: 95 }, (_, i) => String.fromCharCode(32 + i)), '한', '中'].map((glyph) => `${face}|${glyph}`),
+)
+
+// Glyph widths in window px by `face|glyph` (inline.ts glyphOf), for the fonts they were measured in. `missing` waits
+// for measuring; `version` changes with each batch measured, so text wrapped with an estimate for one wraps again.
+type Glyphs = { font: string; widths: Map<string, number>; missing: Set<string>; version: number; ready: boolean }
+
+function faceOf(run: Run, style: { code?: boolean; bold?: boolean }): Face {
+  if (style.code || run.code) return 'code'
+  const bold = style.bold || run.bold
+  return bold && run.italic ? 'boldItalic' : bold ? 'bold' : run.italic ? 'italic' : 'regular'
+}
+
+function faced(el: NativeElement, face: Face): NativeElement {
+  if (face === 'code') return el.font_family(font.mono)
+  return el
+    .when(face === 'bold' || face === 'boldItalic', (el) => el.font_weight(700))
+    .when(face === 'italic' || face === 'boldItalic', (el) => el.italic())
 }
 
 function sized(px: number): number {
@@ -1663,7 +1707,7 @@ function prose(
   color: `#${string}`,
   style: { code?: boolean; bold?: boolean; scale?: number } = {},
 ) {
-  const { view, sizes, chars, blocks } = measured
+  const { view, sizes, glyphs, blocks } = measured
   const size = sizes.get(id)
   // Mods run interpreted and render often (each streamed delta, hover, drag step), so a block is parsed and wrapped again
   // only when its text, width or font changes.
@@ -1688,10 +1732,8 @@ function prose(
       view?.pendingProse.add(id)
       cx.notify()
     })
-  const final = Boolean(size && chars && view)
-  if (final) view!.pendingProse.delete(id)
-  else view?.pendingProse.add(id)
-  if (!size || !chars || !view)
+  if (!size || !glyphs || !view) view?.pendingProse.add(id)
+  if (!size || !glyphs || !view)
     return box.child(
       div()
         .whitespace_normal()
@@ -1699,21 +1741,34 @@ function prose(
         .child(runs.map((line) => line.map((run) => run.text).join('')).join('\n')),
     )
   // Characters were measured at the body size; bigger text (headings) takes proportionally more room.
-  const maxWidth = (size.width - 1) / scale
-  if (layout.lines?.maxWidth !== maxWidth || layout.lines.chars !== chars)
-    layout.lines = {
-      maxWidth,
-      chars,
-      lines: runs.flatMap((line) =>
-        wrapRuns(line, maxWidth, chars).map((wrapped, n) => ({ runs: wrapped, hard: n === 0 })),
-      ),
-    }
+  // A few px spare: glyphs measured on their own don't account for kerning between them.
+  const maxWidth = (size.width - 3) / scale
+  let estimated = false
+  const measure: Measure = (char, run) => {
+    const glyph = glyphOf(char)
+    if (!glyph) return 0
+    const face = faceOf(run, style)
+    const width = glyphs.widths.get(`${face}|${glyph}`)
+    if (width !== undefined) return width
+    glyphs.missing.add(`${face}|${glyph}`)
+    estimated = true
+    return glyphs.widths.get(`${face}|0`) ?? font.size * 0.6
+  }
+  if (layout.lines?.maxWidth !== maxWidth || layout.lines.version !== glyphs.version) {
+    const lines = runs.flatMap((line) =>
+      wrapRuns(line, maxWidth, measure).map((wrapped, n) => ({ runs: wrapped, hard: n === 0 })),
+    )
+    layout.lines = { maxWidth, version: glyphs.version, estimated, lines }
+  }
+  // Wrapped with an estimate for a glyph still being measured: not its final height yet.
+  if (layout.lines.estimated) view.pendingProse.add(id)
+  else view.pendingProse.delete(id)
   const lines = layout.lines.lines
   const block = measured.row * 1000 + measured.local++
   blocks.set(block, lines)
   const at = (x: number, y: number): Pos => {
     const line = Math.max(0, Math.min(lines.length - 1, Math.floor((y / size.height) * lines.length)))
-    return { block, line, col: columnAt(lines[line]!.runs, x / scale, chars) }
+    return { block, line, col: columnAt(lines[line]!.runs, x / scale, measure) }
   }
   const selection = view.proseSelection && ordered(view.proseSelection.anchor, view.proseSelection.focus)
   return box
@@ -1734,7 +1789,7 @@ function prose(
           lineRange(selection[0], selection[1], block, n, Array.from(line.runs.map((run) => run.text).join('')).length)
         const parts = range ? sliceRuns(line.runs, range[0], range[1]) : { before: line.runs, selected: [], after: [] }
         const draw = (run: Run, selected: boolean) =>
-          runElement(t, run, color, style.bold).when(selected, (el) => el.bg(t.selection))
+          runElement(t, run, color, faceOf(run, style)).when(selected, (el) => el.bg(t.selection))
         return h_flex()
           .whitespace_nowrap()
           .overflow_hidden()
@@ -1751,7 +1806,7 @@ function prose(
     )
 }
 
-function runElement(t: Theme, run: Run, color: `#${string}`, bold = false) {
+function runElement(t: Theme, run: Run, color: `#${string}`, face: Face) {
   const tint = run.url
     ? t.md_link
     : run.code
@@ -1761,12 +1816,13 @@ function runElement(t: Theme, run: Run, color: `#${string}`, bold = false) {
         : run.italic && t.md_italic
           ? t.md_italic
           : color
-  return div()
-    .flex_none()
-    .text_color(tint ?? color)
-    .child(run.text)
-    .when(bold || Boolean(run.bold), (el) => el.font_weight(700))
-    .when(Boolean(run.italic), (el) => el.italic())
+  return faced(
+    div()
+      .flex_none()
+      .text_color(tint ?? color)
+      .child(run.text),
+    face,
+  )
     .when(Boolean(run.strike), (el) => el.line_through())
     .when(Boolean(run.url), (el) =>
       el

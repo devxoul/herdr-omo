@@ -1,8 +1,10 @@
 import { describe, expect, test } from 'bun:test'
 
+import { glyphOf } from '../src/mod/inline'
+import type { Measure } from '../src/mod/inline'
 import { columnAt, lineRange, ordered, selectedText, sliceRuns, wordAt } from '../src/mod/selection'
 
-const widths = { narrow: 10, hangul: 18, wide: 20 }
+const widths: Measure = (char) => (glyphOf(char) === '한' ? 18 : 10)
 
 describe('selection', () => {
   test('orders a selection dragged backwards', () => {

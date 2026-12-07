@@ -1,7 +1,6 @@
 // Text selection over the lines the tab lays out itself (inline.ts), which plain elements don't have: positions are a
 // prose block's order in the transcript, a line in it and a column counted in characters.
-import { charWidth } from './inline'
-import type { Run, Widths } from './inline'
+import type { Measure, Run } from './inline'
 
 export type Pos = { block: number; line: number; col: number }
 // `hard`: the line starts a line of its own in the source, rather than continuing one the tab wrapped.
@@ -19,15 +18,16 @@ export function lineRange(start: Pos, end: Pos, block: number, line: number, len
   return from < to ? [from, to] : null
 }
 
-export function columnAt(runs: Run[], x: number, widths: Widths): number {
+export function columnAt(runs: Run[], x: number, measure: Measure): number {
   let at = 0
   let col = 0
-  for (const char of Array.from(runs.map((run) => run.text).join(''))) {
-    const w = charWidth(char, widths)
-    if (x < at + w / 2) return col
-    at += w
-    col++
-  }
+  for (const run of runs)
+    for (const char of Array.from(run.text)) {
+      const w = measure(char, run)
+      if (x < at + w / 2) return col
+      at += w
+      col++
+    }
   return col
 }
 
