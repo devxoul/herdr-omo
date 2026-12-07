@@ -1,26 +1,36 @@
 // Keeps one `omo --mode rpc` session alive for an omo tab and relays its JSONL over a localhost TCP socket,
 // because Herdr mods can open TCP sockets but can't spawn long-lived processes or read their stdout.
 // Started by the mod through herdr-core (`hc run --bg`), so it outlives Herdr window reloads.
-// Usage: bun bridge.ts <key> <cwd>   (key doubles as the omo session id, so reopening resumes it)
+// Usage: bun bridge.ts <key> <cwd>   (key is the omo session id the tab opened with, so reopening resumes it)
+//
+// The tab's key names its bridge and state for the tab's whole life, but the session behind it can change: /new,
+// /fork, /clone and /resume (or another client) replace omo's session in place. The tab can't change its own props,
+// so the bridge records the session it now holds (sessionRecord) and a restarted bridge resumes that one, in its
+// folder; `homo tui` hands that one to the TUI.
 import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 
 import type { Socket } from 'bun'
 
-import { STATE_DIR, stateFile } from './paths'
+import { THEME_STATUS } from './mod/rpc'
+import { sessionRecord, STATE_DIR, stateFile } from './paths'
 
-const [key, cwd] = Bun.argv.slice(2)
-if (!key || !cwd) throw new Error('usage: bun bridge.ts <key> <cwd>')
+const [key, tabCwd] = Bun.argv.slice(2)
+if (!key || !tabCwd) throw new Error('usage: bun bridge.ts <key> <cwd>')
 
 const home = process.env.HOME
 const file = stateFile(key)
-// Every line both ways, so a mod that reconnects (hot reload, app restart) rebuilds the same transcript.
-const history: string[] = []
+const { sessionId, cwd } = readRecord() ?? { sessionId: key, cwd: tabCwd }
+// Every line both ways since the session began, so a mod that reconnects (hot reload, app restart) rebuilds the same
+// transcript.
+let history: string[] = []
+// The extension sends omo's theme once per omo, not per session, so it outlives a session's history.
+let theme: string | null = null
 const pending = new Map<Socket<undefined>, string>()
 
 const omoBin = Bun.which('omo') ?? `${home}/.bun/bin/omo`
 // Titled like an interactive session, which omo does only for interactive launches unless asked.
 // Background job widgets reach RPC clients only as extension events, which a client has to ask for.
-const omo = Bun.spawn([omoBin, '--mode', 'rpc', '--auto-title-sessions', '--session-id', key], {
+const omo = Bun.spawn([omoBin, '--mode', 'rpc', '--auto-title-sessions', '--session-id', sessionId], {
   cwd,
   // Without the question capability omo asks a question as one plain select per question, losing typed answers,
   // the comment, the deadline and answer-later questions.
@@ -82,6 +92,8 @@ for await (const chunk of omo.stdout) {
     buffer = buffer.slice(newline + 1)
     // Per-hook progress ticks run into the hundreds per turn and the tab never shows them.
     if (!line || line.startsWith('{"type":"tool_hook_status"')) continue
+    if (line.startsWith('{"type":"session_replaced"')) replaced(line)
+    else if (line.includes(`"statusKey":"${THEME_STATUS}"`)) theme = line
     // Filling the composer is a one-off act: replayed to a reconnecting tab, it would overwrite what was typed since.
     if (line.includes('"method":"set_editor_text"')) broadcast(line)
     else record(line)
@@ -111,6 +123,25 @@ function resumeIfInterrupted(line: string) {
   const resume = { id: 'resume', type: 'resume_session', unlessStopped: true }
   omo.stdin.write(`${JSON.stringify(resume)}\n`)
   omo.stdin.flush()
+}
+
+// A new session starts a new history, headed by the event so a reconnecting tab knows the session moved, and by the
+// new session's stored messages, which the tab rebuilds its transcript from.
+function replaced(line: string) {
+  const event = JSON.parse(line) as { durableSessionId: string; cwd: string }
+  mkdirSync(STATE_DIR, { recursive: true })
+  writeFileSync(sessionRecord(key!), JSON.stringify({ sessionId: event.durableSessionId, cwd: event.cwd }))
+  history = theme ? [theme] : []
+  omo.stdin.write(`${JSON.stringify({ id: 'replaced', type: 'get_messages' })}\n`)
+  omo.stdin.flush()
+}
+
+function readRecord(): { sessionId: string; cwd: string } | null {
+  try {
+    return JSON.parse(readFileSync(sessionRecord(key!), 'utf8'))
+  } catch {
+    return null
+  }
 }
 
 // A replacement bridge may already have written its own state while this one shuts down; leave that file alone.

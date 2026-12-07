@@ -4,7 +4,7 @@ import { join } from 'node:path'
 
 import type { Subprocess } from 'bun'
 
-import { STATE_DIR, stateFile } from '../src/paths'
+import { sessionRecord, STATE_DIR, stateFile } from '../src/paths'
 import { fakeOmo, readLog, ROOT } from './helpers'
 
 const TIMEOUT = 5_000
@@ -15,6 +15,7 @@ afterEach(async () => {
     proc.kill()
     await proc.exited
     rmSync(stateFile(key), { force: true })
+    rmSync(sessionRecord(key), { force: true })
     rmSync(dir, { recursive: true, force: true })
   }
 })
@@ -86,6 +87,38 @@ describe('bridge', () => {
     expect(await resumed(messages)).toBe(false)
   })
 
+  test('starts a new history when the session is replaced, and resumes the replacement after a restart', async () => {
+    // given
+    const { proc, key, port, omo } = await startBridge([])
+    const first = await connect(port)
+    first.send({ type: 'prompt', message: 'before' })
+    await first.next((l) => l.includes('"type":"echo"') && l.includes('"before"'))
+
+    // when
+    first.send({ type: 'new_session' })
+    await first.next((l) => l.startsWith('{"id":"replaced"'))
+
+    // then
+    const second = await connect(port)
+    await second.next((l) => l.startsWith('{"id":"replaced"'))
+    expect(second.lines.map((l) => JSON.parse(l).type)).toEqual(['session_replaced', 'response'])
+    const cwd = JSON.parse(second.lines[0]!).cwd
+    expect(JSON.parse(readFileSync(sessionRecord(key), 'utf8'))).toEqual({ sessionId: 'replacement', cwd })
+    first.close()
+    second.close()
+
+    proc.kill('SIGTERM')
+    await proc.exited
+    const restarted = await connect((await startBridge([], key, omo)).port)
+    await restarted.next((l) => l.startsWith('{"id":"history"'))
+    restarted.close()
+    expect(
+      readLog(omo.log)
+        .filter((e) => e.argv)
+        .at(-1)?.argv,
+    ).toEqual(['--mode', 'rpc', '--auto-title-sessions', '--session-id', 'replacement'])
+  })
+
   test('removes its state file once omo exits on SIGTERM', async () => {
     const { proc, key } = await startBridge([])
     proc.kill('SIGTERM')
@@ -108,9 +141,7 @@ async function resumed(messages: object[]): Promise<boolean> {
   return Boolean(resume)
 }
 
-async function startBridge(messages: object[]) {
-  const key = `test-${crypto.randomUUID()}`
-  const omo = fakeOmo()
+async function startBridge(messages: object[], key = `test-${crypto.randomUUID()}`, omo = fakeOmo()) {
   const file = stateFile(key)
   mkdirSync(STATE_DIR, { recursive: true })
   const ready = new Promise<void>((resolve, reject) => {

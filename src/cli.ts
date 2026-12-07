@@ -8,14 +8,14 @@
 //   homo install                                        build the mod into Herdr and register the omo extension
 //   homo uninstall                                      undo `homo install`
 import { randomUUID } from 'node:crypto'
-import { existsSync, readFileSync } from 'node:fs'
+import { existsSync, readFileSync, rmSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 
 import { fail } from './fail'
 import { checkMod, install, uninstall } from './install'
-import { bridgeName, stateFile, TUI_DIR } from './paths'
+import { bridgeName, sessionRecord, stateFile, TUI_DIR } from './paths'
 
 // Herdr runs this from mods with a bare environment, so name every program by its full path.
 const HOME = homedir()
@@ -49,6 +49,7 @@ switch (positionals[0]) {
   case 'shell':
     await stopBridge(need('key'))
     await restoreShell(need('pane'), need('shell'))
+    rmSync(sessionRecord(need('key')), { force: true })
     break
   case 'install':
     await install()
@@ -146,16 +147,23 @@ async function tuiToGui(pane: string, terminal: string) {
 // With the shell the GUI replaced still around, the TUI runs inside it, so quitting omo lands back at its prompt.
 // Without it, a new shell runs the TUI and stays after omo exits: a terminal that ended with omo would take its pane,
 // and a lone pane's tab, with it when `homo gui` stops omo, leaving the GUI nowhere to open.
-async function guiToTui(pane: string, key: string, cwd: string, shell?: string) {
+// The tab hands over the session its bridge holds now, which /new, /fork or /resume may have changed (bridge.ts).
+async function guiToTui(pane: string, key: string, tabCwd: string, shell?: string) {
   await stopBridge(key)
+  const record = sessionRecord(key)
+  const { sessionId, cwd } = existsSync(record)
+    ? (JSON.parse(readFileSync(record, 'utf8')) as { sessionId: string; cwd: string })
+    : { sessionId: key, cwd: tabCwd }
   if (shell && (await live(shell))) {
     await restoreShell(pane, shell)
-    await Bun.$`${HC} send ${shell} ${`omo --session-id ${shellQuote(key)}`}`.quiet()
-    return
+    const resume = cwd === tabCwd ? '' : `cd ${shellQuote(cwd)} && `
+    await Bun.$`${HC} send ${shell} ${`${resume}omo --session-id ${shellQuote(sessionId)}`}`.quiet()
+  } else {
+    const login = process.env.SHELL ?? '/bin/zsh'
+    const command = `cd ${shellQuote(cwd)} && omo --session-id ${shellQuote(sessionId)}; exec ${shellQuote(login)} -li`
+    await replacePane(pane, { argv: [login, '-lic', command] })
   }
-  const login = process.env.SHELL ?? '/bin/zsh'
-  const command = `cd ${shellQuote(cwd)} && omo --session-id ${shellQuote(key)}; exec ${shellQuote(login)} -li`
-  await replacePane(pane, { argv: [login, '-lic', command] })
+  rmSync(record, { force: true })
 }
 
 async function live(terminal: string): Promise<boolean> {
