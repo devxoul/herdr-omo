@@ -29,6 +29,8 @@ homo fix the tests  # open it with a first prompt
 ```
 
 In the GUI, **Open in TUI** hands the session to an omo TUI, and **Back to shell** returns to the shell it replaced.
+`/tree`, `/fork`, `/clone`, `/resume` and `/export` work as in the TUI; hover a message to edit, retry, fork from or
+label it.
 
 The model and thinking level take omo's TUI keys: ctrl+l picks a model (or `/model`), ctrl+p and ctrl+shift+p cycle
 favorite models, and shift+tab cycles the thinking level (or `/thinking`). The footer's model, effort and fast mode are

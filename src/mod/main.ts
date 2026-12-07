@@ -51,7 +51,7 @@ import { findModel, matchLevels, matchModels, pickerOf } from './models'
 import { askLabel, countdown, draftAnswers, draftFrom, permissionParts, resolvedNotice } from './questions'
 import type { Draft } from './questions'
 import { queuePanel } from './queue'
-import { textOf, THEME_STATUS } from './rpc'
+import { SESSIONS_COMMAND, SESSIONS_STATUS, textOf, THEME_STATUS } from './rpc'
 import type {
   AnswerResponse,
   Ask,
@@ -66,13 +66,17 @@ import type {
   QuestionAsk,
   QueuedInput,
   QueueMode,
+  SavedSession,
   SessionStats,
   SlashCommand,
   StoredMessage,
   ThinkingLevel,
+  TreeNode,
 } from './rpc'
 import { columnAt, lineRange, ordered, selectedText, sliceRuns, wordAt } from './selection'
 import type { Line, Pos } from './selection'
+import { activeMessages, alignEntries, filterRows, forkRows, sessionRows, treeLabels, treeRows } from './sessions'
+import type { PickerRow } from './sessions'
 import { SettingsPanel } from './settings'
 import { compactionLabel, contextText, fallbackExhausted, formatTokens, retryLabel, usageText } from './status'
 import type { Retry } from './status'
@@ -153,12 +157,16 @@ type Bash = {
   result?: BashResult
   error?: string
 }
+// entryId: the message's entry in the session file (sessions.ts), once known; what editing, retrying, forking and
+// labelling it name.
 type Item =
-  | { kind: 'user'; text: string; images?: number }
+  | { kind: 'user'; text: string; images?: number; entryId?: string }
   | { kind: 'error' | 'warning' | 'notice'; text: string }
-  | { kind: 'assistant'; blocks: (Block | undefined)[] }
+  | { kind: 'assistant'; blocks: (Block | undefined)[]; entryId?: string }
   | Tool
   | Bash
+type Message = Extract<Item, { kind: 'user' | 'assistant' }>
+type Done = Extract<Event, { type: 'response' }>
 // A line of the menu over the composer: a command to complete, a model or thinking level to pick, an earlier prompt
 // or a file path to fill in.
 type MenuRow = { label: string; detail?: string; current?: boolean; pick: (cx: Context) => void }
@@ -287,6 +295,21 @@ export default class OmoTab extends View {
   // reconnecting copy, and only the copy that asked puts the text back in its editor, once.
   requests = new Map<string, string>()
   requestCount = 0
+  // The transcript's prompts and replies, one per stored message (a reply split by tool calls is several items).
+  messages: Message[][] = []
+  tree: { tree: TreeNode[]; leafId: string | null } | null = null
+  labels = new Map<string, string>()
+  // What to do with the answers to this copy's own requests, by request id. The bridge replays answers to requests
+  // an earlier copy sent too; those find nothing here, so a reload never runs a follow-up twice.
+  waiting = new Map<string, (response: Done) => void>()
+  ids = 0
+  navPicker: { kind: 'tree' | 'fork' | 'resume'; title: string; rows: PickerRow[]; at: number } | null = null
+  // The prompt, reply or label the composer is editing instead of writing a new prompt.
+  messageEdit: { kind: 'user' | 'assistant' | 'label'; entryId: string } | null = null
+  hovered: string | null = null
+  listingSessions = false
+  // Said once the next stored transcript loads, which a replacement session's reload would otherwise wipe.
+  afterLoad: string | null = null
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -304,6 +327,7 @@ export default class OmoTab extends View {
       this.refreshPicker()
       this.history.edited(this.input.value())
       this.followAtToken(cx)
+      if (this.navPicker) this.navPicker.at = 0
       cx.notify()
     })
     this.input.on('paste_other', (_e, cx) => this.pasteOther(cx))
@@ -566,6 +590,7 @@ export default class OmoTab extends View {
         this.send({ type: 'get_commands', id: 'commands' })
         this.send({ type: 'get_state', id: 'state' })
         this.send({ type: 'get_session_stats', id: 'usage' })
+        this.send({ type: 'get_tree', id: 'tree' })
         cx.notify()
         await this.readLoop(cx)
         this.connection = 'reconnecting'
@@ -606,6 +631,7 @@ export default class OmoTab extends View {
     this.queued = []
     this.editing = null
     this.runningBash = null
+    this.messages = []
     this.clearRunning()
   }
 
@@ -665,13 +691,36 @@ export default class OmoTab extends View {
     switch (msg.type) {
       case 'message_start': {
         const m = msg.message
-        if (m.role === 'user') this.items.push(userItem(m.content))
+        if (m.role === 'user') this.addUser(userItem(m.content))
         else if (m.role === 'assistant') {
           this.startAssistant()
           this.model = m.model ?? this.model
         }
         break
       }
+      // Names the message just stored: the newest one of its kind not named yet.
+      case 'entry_appended': {
+        const role = msg.entry.message?.role
+        if (msg.entry.type !== 'message' || (role !== 'user' && role !== 'assistant')) break
+        for (let i = this.messages.length - 1; i >= 0; i--) {
+          const items = this.messages[i]!
+          if (items[0]?.kind !== role || items[0].entryId) continue
+          for (const item of items) item.entryId = msg.entry.id
+          break
+        }
+        break
+      }
+      // The bridge follows the event with the new session's stored messages (bridge.ts replaced).
+      case 'session_replaced':
+        this.reset()
+        this.sessionName = msg.sessionName ?? null
+        this.tree = null
+        this.labels = new Map()
+        this.navPicker = null
+        this.messageEdit = null
+        this.statsStale = true
+        this.send({ type: 'get_tree', id: 'tree' })
+        break
       case 'message_update': {
         const e = msg.assistantMessageEvent
         const blocks = (this.assistant ?? this.startAssistant()).blocks
@@ -798,7 +847,14 @@ export default class OmoTab extends View {
         } else if (msg.method === 'setTitle') this.extensionTitle = msg.title || null
         else if (msg.method === 'setStatus' && msg.statusKey === THEME_STATUS)
           this.omoTheme = msg.statusText ? (JSON.parse(msg.statusText) as OmoTheme) : null
-        else if (msg.method === 'setStatus') {
+        // The session list answers this tab's /resume; it is no status to show, and a replayed one is stale.
+        else if (msg.method === 'setStatus' && msg.statusKey === SESSIONS_STATUS) {
+          if (!this.listingSessions) break
+          this.listingSessions = false
+          const rows = sessionRows(JSON.parse(msg.statusText ?? '[]') as SavedSession[])
+          if (rows.length) this.openNav('resume', 'Resume a session', rows)
+          else this.items.push({ kind: 'notice', text: 'No other sessions in this folder.' })
+        } else if (msg.method === 'setStatus') {
           if (msg.statusText === undefined) this.statuses.delete(msg.statusKey)
           else this.statuses.set(msg.statusKey, msg.statusText)
         } else if (msg.method === 'setWidget') {
@@ -858,7 +914,10 @@ export default class OmoTab extends View {
       case 'queue_update':
         this.setQueue(msg.ordered)
         break
-      case 'response':
+      case 'response': {
+        const id = (msg as { id?: string }).id ?? ''
+        const then = this.waiting.get(id)
+        this.waiting.delete(id)
         if (msg.command === 'bash') this.finishBash(msg)
         else if (msg.command === 'get_messages' && msg.success) this.loadMessages(msg.data.messages)
         else if (msg.command === 'get_commands' && msg.success) this.commands = msg.data.commands
@@ -896,17 +955,22 @@ export default class OmoTab extends View {
         } else if (msg.command === 'get_session_stats' && msg.success) {
           this.stats = msg.data
           if (msg.id === 'stats') this.items.push({ kind: 'notice', text: describeStats(msg.data) })
-        } else if (msg.command === 'new_session' && msg.success) {
-          this.send({ type: 'get_messages', id: 'history' })
-          this.statsStale = true
-        } else if (msg.command === 'compact') {
+        } else if (msg.command === 'get_tree' && msg.success) {
+          this.tree = msg.data
+          this.labels = treeLabels(msg.data.tree)
+          this.nameMessages()
+        } else if ((msg.command === 'export_html' || msg.command === 'export_jsonl') && msg.success)
+          this.items.push({ kind: 'notice', text: `Exported to ${msg.data.path}` })
+        else if (msg.command === 'compact') {
           if (!msg.success && !this.manualCompactionEnded)
             this.items.push({ kind: 'error', text: msg.error ?? 'compact failed' })
           this.manualCompactionEnded = false
           // A draft for a question that closed meanwhile is refused; its question_resolved already cleared the card.
         } else if (!msg.success && msg.command !== 'extension_ui_progress')
           this.items.push({ kind: 'error', text: explainFailure(msg.error ?? `${msg.command} failed`) })
+        if (then && msg.success) then(msg)
         break
+      }
     }
   }
 
@@ -917,11 +981,47 @@ export default class OmoTab extends View {
     this.thinkingLevel = thinkingLevel
   }
 
+  call(command: Extract<Command, { id: string }>, then: (response: Done) => void) {
+    this.waiting.set(command.id, then)
+    this.send(command)
+  }
+
+  // Unique across copies, so a replayed answer to an earlier copy's request is never taken for one of this copy's.
+  newId(): string {
+    return `homo-${Date.now()}-${++this.ids}`
+  }
+
+  // The transcript again after the session's position moved within it (tree navigation, an edit). Not as `history`:
+  // the bridge reads that answer to resume an interrupted turn, and an edited prompt waits unanswered on purpose.
+  reload(then: () => void = () => {}) {
+    this.send({ type: 'get_messages', id: 'messages' })
+    this.call({ type: 'get_tree', id: this.newId() }, then)
+  }
+
+  // Names each message by its stored entry, from the last tree omo sent.
+  nameMessages() {
+    if (!this.tree) return
+    // Replies without text (tool calls alone) are left out on both sides: there is nothing to edit in them.
+    const shown = this.messages.filter((items) => messageText(items))
+    const ids = alignEntries(
+      shown.map((items) => ({ role: items[0]!.kind, text: messageText(items) })),
+      activeMessages(this.tree.tree, this.tree.leafId).filter((m) => m.text),
+    )
+    shown.forEach((items, i) => {
+      for (const item of items) item.entryId = ids[i] ?? item.entryId
+    })
+  }
+
+  addUser(item: Message) {
+    this.items.push(item)
+    this.messages.push([item])
+  }
+
   // The session's past, as omo stored it: what a session handed over from the TUI already holds.
   loadMessages(messages: StoredMessage[]) {
     this.reset()
     for (const m of messages) {
-      if (m.role === 'user') this.items.push(userItem(m.content))
+      if (m.role === 'user') this.addUser(userItem(m.content))
       else if (m.role === 'bashExecution') {
         const { command, excludeFromContext, ...result } = m
         const id = `stored-${this.items.length}`
@@ -930,8 +1030,13 @@ export default class OmoTab extends View {
       } else if (m.role === 'assistant') {
         this.model = m.model ?? this.model
         const blocks: Block[] = []
+        const parts: Message[] = []
+        this.messages.push(parts)
         const flush = () => {
-          if (blocks.length) this.items.push({ kind: 'assistant', blocks: blocks.splice(0) })
+          if (!blocks.length) return
+          const part: Message = { kind: 'assistant', blocks: blocks.splice(0) }
+          this.items.push(part)
+          parts.push(part)
         }
         for (const c of m.content) {
           if (c.type === 'text') blocks.push({ type: 'text', text: c.text })
@@ -945,6 +1050,9 @@ export default class OmoTab extends View {
         if (m.errorMessage) this.items.push({ kind: 'error', text: m.errorMessage })
       } else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.isError, m.content)
     }
+    this.nameMessages()
+    if (this.afterLoad) this.items.push({ kind: 'notice', text: this.afterLoad })
+    this.afterLoad = null
   }
 
   finishBash(msg: Extract<Event, { type: 'response'; command: 'bash' }>) {
@@ -1039,9 +1147,11 @@ export default class OmoTab extends View {
   }
 
   startAssistant() {
-    this.assistant = { kind: 'assistant', blocks: [] }
-    this.items.push(this.assistant)
-    return this.assistant
+    const assistant: Extract<Item, { kind: 'assistant' }> = { kind: 'assistant', blocks: [] }
+    this.assistant = assistant
+    this.items.push(assistant)
+    this.messages.push([assistant])
+    return assistant
   }
 
   send(command: Command) {
@@ -1051,6 +1161,8 @@ export default class OmoTab extends View {
   // Enter steers a busy omo; Alt+Enter (followUp) queues the message until omo has finished. Idle, both prompt.
   submit(cx: Context, followUp = false) {
     const message = this.input.value().trim()
+    if (this.navPicker) return this.chooseNav(this.navRows()[this.navPicker.at], cx)
+    if (this.messageEdit && this.socket) return this.saveEdit(message, cx)
     const images = this.attachments.map((a) => a.image)
     // Enter on an empty composer opens a folded question, as in the TUI.
     if (!message && !images.length && this.ask && this.folded(this.ask)) {
@@ -1274,6 +1386,35 @@ export default class OmoTab extends View {
         } else this.items.push({ kind: 'notice', text: this.asks.map((a, i) => `${i + 1}. ${askLabel(a)}`).join('\n') })
         return true
       }
+      case 'tree':
+        this.call({ type: 'get_tree', id: this.newId() }, (r) => {
+          if (r.command === 'get_tree' && r.success)
+            this.openNav('tree', 'Session tree', treeRows(r.data.tree, r.data.leafId))
+        })
+        return true
+      case 'fork':
+        this.call({ type: 'get_fork_messages', id: this.newId() }, (r) => {
+          if (r.command !== 'get_fork_messages' || !r.success) return
+          if (r.data.messages.length) this.openNav('fork', 'Fork from a prompt', forkRows(r.data.messages))
+          else this.items.push({ kind: 'notice', text: 'No prompts to fork from yet.' })
+        })
+        return true
+      case 'clone':
+        this.afterLoad = 'Cloned the session; this is the copy.'
+        this.send({ type: 'clone' })
+        return true
+      case 'resume':
+      case 'sessions':
+        this.listingSessions = true
+        this.send({ type: 'prompt', message: `/${SESSIONS_COMMAND}` })
+        return true
+      // As the TUI's /export: HTML unless the path ends in .jsonl.
+      case 'export':
+        this.send({
+          type: /\.jsonl$/i.test(args) ? 'export_jsonl' : 'export_html',
+          ...(args ? { outputPath: args } : {}),
+        })
+        return true
       default:
         return false
     }
@@ -1375,13 +1516,124 @@ export default class OmoTab extends View {
     })
   }
 
+  openNav(kind: 'tree' | 'fork' | 'resume', title: string, rows: PickerRow[]) {
+    this.messageEdit = null
+    this.input.set_value('')
+    this.navPicker = {
+      kind,
+      title,
+      rows,
+      at: Math.max(
+        0,
+        rows.findIndex((r) => r.current),
+      ),
+    }
+    this.input.focus()
+  }
+
+  navRows(): PickerRow[] {
+    return this.navPicker ? filterRows(this.navPicker.rows, this.input.value()) : []
+  }
+
+  chooseNav(row: PickerRow | undefined, cx: Context) {
+    if (!row || !this.navPicker) return
+    const kind = this.navPicker.kind
+    this.navPicker = null
+    this.input.set_value('')
+    // Picking a prompt in the tree moves to just before it and hands its text back to edit, as the TUI's /tree does.
+    if (kind === 'tree')
+      this.call({ type: 'navigate_tree', id: this.newId(), entryId: row.id }, (r) => {
+        this.reload()
+        if (r.command === 'navigate_tree' && r.success && r.data.editorText) this.input.set_value(r.data.editorText)
+      })
+    else if (kind === 'fork')
+      this.call({ type: 'fork', id: this.newId(), entryId: row.id }, (r) => {
+        if (r.command === 'fork' && r.success && !r.data.cancelled) this.input.set_value(r.data.text)
+      })
+    else this.send({ type: 'switch_session', sessionPath: row.id })
+    cx.notify()
+  }
+
+  closeNav(cx: Context) {
+    this.navPicker = null
+    this.input.set_value('')
+    cx.notify()
+  }
+
+  navKey(e: KeyEvent, cx: Context) {
+    const count = this.navRows().length
+    if (!this.navPicker) return
+    if (e.key === 'down' && count) this.navPicker.at = (this.navPicker.at + 1) % count
+    else if (e.key === 'up' && count) this.navPicker.at = (this.navPicker.at + count - 1) % count
+    else if (e.key === 'escape') this.navPicker = null
+    else return
+    cx.stop_propagation()
+    cx.notify()
+  }
+
+  startEdit(kind: 'user' | 'assistant' | 'label', entryId: string, text: string, cx: Context) {
+    this.navPicker = null
+    this.messageEdit = { kind, entryId }
+    this.input.set_value(text)
+    this.input.set_selected_range({ start: text.length, end: text.length })
+    this.input.focus()
+    cx.notify()
+  }
+
+  cancelMessageEdit(cx: Context) {
+    this.messageEdit = null
+    this.input.set_value('')
+    cx.notify()
+  }
+
+  // Enter while editing: a prompt is sent again in its new words on a new branch (as the TUI's /tree and resubmit), a
+  // reply is replaced in place, a label is set or, left empty, cleared.
+  saveEdit(text: string, cx: Context) {
+    const { kind, entryId } = this.messageEdit!
+    if (!text && kind !== 'label') return
+    this.messageEdit = null
+    this.input.set_value('')
+    if (kind === 'label') {
+      this.send(text ? { type: 'set_label', entryId, label: text } : { type: 'set_label', entryId })
+      if (text) this.labels.set(entryId, text)
+      else this.labels.delete(entryId)
+    } else if (kind === 'assistant')
+      this.call({ type: 'edit_assistant_message', id: this.newId(), entryId, text }, () => this.reload())
+    else this.resend(entryId, text)
+    cx.notify()
+  }
+
+  // The edited prompt stored in place of the original without asking omo again.
+  saveUserEdit(cx: Context) {
+    const text = this.input.value().trim()
+    if (!text || this.messageEdit?.kind !== 'user') return
+    const { entryId } = this.messageEdit
+    this.messageEdit = null
+    this.input.set_value('')
+    this.call({ type: 'edit_user_message', id: this.newId(), entryId, text }, () => this.reload())
+    cx.notify()
+  }
+
+  // Asks again from a prompt: back to just before it, then the prompt (or its edit) as a new branch. The tree is read
+  // before the prompt goes, so the transcript's entries are named before the new turn adds to it.
+  resend(entryId: string, text: string) {
+    this.call({ type: 'navigate_tree', id: this.newId(), entryId }, () =>
+      this.reload(() => {
+        this.pinned = true
+        this.send({ type: 'prompt', message: text })
+      }),
+    )
+  }
+
   // What the command menu offers for the text typed so far: only while it is a single /word or $word.
   menu(): SlashCommand[] {
     const typed = this.input.value()
-    if (this.menuDismissed || !/^[/$]\S*$/.test(typed)) return []
+    if (this.menuDismissed || this.navPicker || this.messageEdit || !/^[/$]\S*$/.test(typed)) return []
     const marker = typed[0]
     const query = typed.slice(1).toLowerCase()
-    const all = [...BUILTINS, ...this.commands].filter((c) => (c.syntax === 'dollar' ? '$' : '/') === marker)
+    const all = [...BUILTINS, ...this.commands].filter(
+      (c) => (c.syntax === 'dollar' ? '$' : '/') === marker && c.name !== SESSIONS_COMMAND,
+    )
     const starts = all.filter((c) => c.name.toLowerCase().startsWith(query))
     const contains = all.filter((c) => !starts.includes(c) && c.name.toLowerCase().includes(query))
     return [...starts, ...contains].slice(0, 8)
@@ -1396,6 +1648,11 @@ export default class OmoTab extends View {
   }
 
   menuKey(e: KeyEvent, cx: Context) {
+    if (this.navPicker) return this.navKey(e, cx)
+    if (this.messageEdit && e.key === 'escape') {
+      cx.stop_propagation()
+      return this.cancelMessageEdit(cx)
+    }
     const items = this.menuRows()
     if (e.keystroke === 'ctrl-r') {
       this.searching = !this.searching
@@ -1619,7 +1876,7 @@ export default class OmoTab extends View {
   // the shown one, and escape folds an opened answer-later question again.
   askKey(e: KeyEvent, cx: Context) {
     const ask = this.ask
-    if (!ask || this.editing || this.picker || this.menuRows().length) return
+    if (!ask || this.editing || this.messageEdit || this.picker || this.navPicker || this.menuRows().length) return
     const alt = e.modifiers.alt && !e.modifiers.platform && !e.modifiers.control
     if (alt && e.key === 'down' && !this.input.value().trim()) this.cycleAsk(1)
     else if (alt && (e.key === 'up' || e.key === 'a')) this.opened.add(ask.id)
@@ -1740,6 +1997,8 @@ export default class OmoTab extends View {
             .when(jobs, (el) => el.child(jobArea(t, jobs!, sized)))
             .when(this.panel.page, (el) => el.child(this.panel.render(t)))
             .when(this.queued.length > 0, (el) => el.child(queuePanel(t, this.queueActions(), sized)))
+            .when(Boolean(this.navPicker), (el) => el.child(this.navPanel(t)))
+            .when(Boolean(this.messageEdit), (el) => el.child(this.editBanner(t, this.messageEdit!.kind)))
             .child(this.composer(t))
             .children(widgets(true))
             .child(this.footer(t))
@@ -1827,7 +2086,14 @@ export default class OmoTab extends View {
     this.rowsOffset = offset
     let y = 0
     let positioned = true
-    const place = (key: string, number: number, build: () => NativeElement | null, retained = false) => {
+    // hover: the message (entry id) a pointer over the row shows the actions of.
+    const place = (
+      key: string,
+      number: number,
+      build: () => NativeElement | null,
+      retained = false,
+      hover?: string,
+    ) => {
       const height = this.rowHeights.get(key)
       const prose = `md-${key.slice('row-'.length)}`
       const settled = !pending.some((id) => id === prose || id.startsWith(`${prose}-`))
@@ -1847,9 +2113,19 @@ export default class OmoTab extends View {
           if (Math.floor(block / 1000) === number) this.proseBlocks.delete(block)
       const row = build()
       if (!row) return
-      rows.push(row.id(key).on_size_change((size) => this.rowHeights.set(key, size.height / zoom)))
+      rows.push(
+        row
+          .id(key)
+          .on_size_change((size) => this.rowHeights.set(key, size.height / zoom))
+          .when(Boolean(hover), (el) => el.on_hover((over, cx) => this.hover(hover!, over, cx))),
+      )
       y += height ?? 0
     }
+    // A reply's actions go after its last part.
+    const lastPart = new Map<string, number>()
+    this.items.forEach((item, i) => {
+      if (item.kind === 'assistant' && item.entryId) lastPart.set(item.entryId, i)
+    })
     let tools: Tool[] = []
     let toolsAt = 0
     const flush = () => {
@@ -1882,8 +2158,12 @@ export default class OmoTab extends View {
           if (!block?.text.trim()) return
           if (block.type === 'thinking') {
             const row = gap()
-            return place(`row-${i}-${b}`, rowNumber(i, b), () =>
-              row().child(this.thinking(t, block, `think-${i}-${b}`)),
+            return place(
+              `row-${i}-${b}`,
+              rowNumber(i, b),
+              () => row().child(this.thinking(t, block, `think-${i}-${b}`)),
+              false,
+              item.entryId,
             )
           }
           const id = `md-${i}-${b}`
@@ -1908,6 +2188,7 @@ export default class OmoTab extends View {
                 return row().child(drawn ?? markdownBlock(t, `${id}-${k}`, md))
               },
               Boolean(drawn),
+              item.entryId,
             )
           })
           // A streaming reply's text can split into fewer blocks than it had a moment ago.
@@ -1916,17 +2197,35 @@ export default class OmoTab extends View {
               if (key.startsWith(`row-${i}-${b}-`) && Number(key.slice(`row-${i}-${b}-`.length)) >= parsed.length)
                 this.toRetain.set(key, null)
         })
+        const entryId = item.entryId
+        if (entryId && lastPart.get(entryId) === i && item !== this.assistant && this.entryText(entryId))
+          place(
+            `row-${i}-actions`,
+            rowNumber(i, 99),
+            () =>
+              column()
+                .pt(6)
+                .child(this.messageActions(t, 'assistant', entryId)),
+            false,
+            entryId,
+          )
         return
       }
-      place(`row-${i}`, rowNumber(i), () => {
-        const row = this.item(t, item, i)
-        return (
-          row &&
-          column()
-            .pt(i === 0 ? 24 : 16)
-            .child(row)
-        )
-      })
+      place(
+        `row-${i}`,
+        rowNumber(i),
+        () => {
+          const row = this.item(t, item, i)
+          return (
+            row &&
+            column()
+              .pt(i === 0 ? 24 : 16)
+              .child(row)
+          )
+        },
+        false,
+        item.kind === 'user' ? item.entryId : undefined,
+      )
     })
     flush()
     if ((this.busy || this.compacting) && !this.blocking() && !this.streamingText())
@@ -1937,6 +2236,165 @@ export default class OmoTab extends View {
       )
     rows.push(div().h(24))
     return rows
+  }
+
+  hover(entryId: string, over: boolean, cx: Context) {
+    if (over) this.hovered = entryId
+    else if (this.hovered === entryId) this.hovered = null
+    cx.notify()
+  }
+
+  entryText(entryId: string): string {
+    return messageText(this.messages.find((items) => items[0]?.entryId === entryId) ?? [])
+  }
+
+  // A message's label, and what can be done with it while the pointer is over it. The actions keep their room when
+  // hidden, so the transcript doesn't shift as the pointer moves.
+  messageActions(t: Theme, kind: 'user' | 'assistant', entryId: string) {
+    const label = this.labels.get(entryId)
+    const shown = this.hovered === entryId && !this.busy && Boolean(this.socket)
+    const action = (name: string, run: (cx: Context) => void) =>
+      div()
+        .id(`omo-${name.toLowerCase()}-${entryId}`)
+        .cursor_pointer()
+        .hover((s) => s.text_color(t.foreground))
+        .on_click((_e, cx) => {
+          if (this.hovered === entryId) run(cx)
+        })
+        .child(name)
+    const actions =
+      kind === 'user'
+        ? [
+            action('Edit', (cx) => this.startEdit('user', entryId, this.entryText(entryId), cx)),
+            action('Retry', (cx) => {
+              this.resend(entryId, this.entryText(entryId))
+              cx.notify()
+            }),
+            action('Fork', (cx) => {
+              this.call({ type: 'fork', id: this.newId(), entryId }, (r) => {
+                if (r.command === 'fork' && r.success && !r.data.cancelled) this.input.set_value(r.data.text)
+              })
+              cx.notify()
+            }),
+          ]
+        : [action('Edit', (cx) => this.startEdit('assistant', entryId, this.entryText(entryId), cx))]
+    actions.push(action('Label', (cx) => this.startEdit('label', entryId, label ?? '', cx)))
+    // The label sits on the message's own edge: right under a prompt, left under a reply.
+    const chip = label ? [labelChip(t, label)] : []
+    const row = h_flex()
+      .gap(10)
+      .opacity(shown ? 1 : 0)
+      .children(actions)
+    return h_flex()
+      .gap(10)
+      .items_center()
+      .text_size(sized(11))
+      .text_color(t.dim)
+      .children(kind === 'user' ? [row, ...chip] : [...chip, row])
+  }
+
+  navPanel(t: Theme) {
+    const picker = this.navPicker!
+    const rows = this.navRows()
+    const at = Math.min(picker.at, rows.length - 1)
+    // A window of rows around the highlighted one: a long session's tree has thousands.
+    const start = Math.max(0, Math.min(at - 6, rows.length - PICKER_ROWS))
+    const selected = rows[at]
+    return v_flex()
+      .id('omo-picker')
+      .rounded(12)
+      .bg(t.surface)
+      .border(1)
+      .border_color(t.accent)
+      .overflow_hidden()
+      .child(
+        h_flex()
+          .px(16)
+          .pt(12)
+          .pb(6)
+          .gap(10)
+          .child(div().text_size(sized(11)).font_semibold().text_color(t.accent_text).child(picker.title.toUpperCase()))
+          .child(div().flex_1())
+          .child(div().text_size(sized(11)).text_color(t.dim).child('type to filter · ↑↓ · ⏎ select · esc')),
+      )
+      .child(
+        v_flex()
+          .px(6)
+          .pb(6)
+          .when(!rows.length, (el) => el.child(div().px(10).py(6).text_color(t.dim).child('Nothing matches.')))
+          .children(
+            rows.slice(start, start + PICKER_ROWS).map((row, n) =>
+              h_flex()
+                .id(`omo-pick-${start + n}`)
+                .h(28)
+                .pl(10 + row.depth * 16)
+                .pr(10)
+                .gap(8)
+                .items_center()
+                .rounded(6)
+                .min_w_0()
+                .cursor_pointer()
+                .when(start + n === at, (el) => el.bg(t.selected))
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => this.chooseNav(row, cx))
+                .child(
+                  div()
+                    .w(10)
+                    .flex_none()
+                    .text_color(row.current ? t.accent_text : t.dim)
+                    .child(row.current ? '●' : row.active ? '•' : ''),
+                )
+                .child(
+                  div()
+                    .flex_1()
+                    .min_w_0()
+                    .truncate()
+                    .text_size(sized(12.5))
+                    .text_color(row.active || picker.kind !== 'tree' ? t.foreground : t.muted)
+                    .child(row.text),
+                )
+                .when(Boolean(row.label), (el) => el.child(labelChip(t, row.label!)))
+                .when(Boolean(row.detail), (el) =>
+                  el.child(div().flex_none().text_size(sized(11)).text_color(t.dim).child(row.detail!)),
+                ),
+            ),
+          ),
+      )
+      .child(
+        h_flex()
+          .px(16)
+          .py(10)
+          .gap(8)
+          .border_t(1)
+          .border_color(t.border)
+          .when(picker.kind === 'tree' && Boolean(selected), (el) =>
+            el.child(
+              button(t, 'omo-pick-label', 'Label', 'small', (_e, cx) =>
+                this.startEdit('label', selected!.id, selected!.label ?? '', cx),
+              ),
+            ),
+          )
+          .child(button(t, 'omo-pick-cancel', 'Cancel', 'small', (_e, cx) => this.closeNav(cx))),
+      )
+  }
+
+  editBanner(t: Theme, kind: 'user' | 'assistant' | 'label') {
+    const title = {
+      user: 'Editing your prompt: ⏎ sends it again as a new branch',
+      assistant: "Editing omo's reply: ⏎ replaces it",
+      label: 'Label for this message: ⏎ sets it, empty clears it',
+    }[kind]
+    return h_flex()
+      .px(4)
+      .gap(8)
+      .items_center()
+      .text_size(sized(11.5))
+      .text_color(t.accent_text)
+      .child(div().flex_1().min_w_0().truncate().child(title))
+      .when(kind === 'user', (el) =>
+        el.child(button(t, 'omo-edit-save', 'Save without sending', 'small', (_e, cx) => this.saveUserEdit(cx))),
+      )
+      .child(button(t, 'omo-edit-cancel', 'Cancel', 'small', (_e, cx) => this.cancelMessageEdit(cx)))
   }
 
   streamingText() {
@@ -1958,8 +2416,9 @@ export default class OmoTab extends View {
   item(t: Theme, item: Exclude<Item, Tool | { kind: 'assistant' }>, i: number): Element | null {
     switch (item.kind) {
       case 'user':
-        return h_flex()
-          .justify_end()
+        return v_flex()
+          .items_end()
+          .gap(4)
           .child(
             v_flex()
               .max_w(560)
@@ -1979,6 +2438,7 @@ export default class OmoTab extends View {
                 ),
               ),
           )
+          .when(Boolean(item.entryId), (el) => el.child(this.messageActions(t, 'user', item.entryId!)))
       case 'bash':
         return this.bash(t, item, i)
       case 'error':
@@ -3359,11 +3819,44 @@ const BUILTINS: SlashCommand[] = [
     source: 'extension',
     syntax: 'slash',
   },
+  { name: 'tree', description: 'Navigate the session tree (switch branches)', source: 'extension', syntax: 'slash' },
+  { name: 'fork', description: 'Start a new session from a previous prompt', source: 'extension', syntax: 'slash' },
+  { name: 'clone', description: 'Duplicate the session at the current position', source: 'extension', syntax: 'slash' },
+  { name: 'resume', description: 'Resume a different session', source: 'extension', syntax: 'slash' },
+  {
+    name: 'export',
+    description: 'Export the session (HTML, or a .html/.jsonl path)',
+    source: 'extension',
+    syntax: 'slash',
+  },
 ]
 
-function userItem(content: Content): Item {
+function userItem(content: Content): Message {
   const images = Array.isArray(content) ? content.filter((c) => c.type === 'image').length : 0
   return images ? { kind: 'user', text: textOf(content), images } : { kind: 'user', text: textOf(content) }
+}
+
+const PICKER_ROWS = 12
+
+// A message's text as stored, for matching it to its entry and to edit: text blocks only, without thinking.
+function messageText(items: Message[]): string {
+  return items
+    .map((i) => (i.kind === 'user' ? i.text : i.blocks.flatMap((b) => (b?.type === 'text' ? [b.text] : [])).join('\n')))
+    .filter(Boolean)
+    .join('\n')
+    .trim()
+}
+
+function labelChip(t: Theme, label: string) {
+  return div()
+    .flex_none()
+    .px(6)
+    .rounded(4)
+    .border(1)
+    .border_color(t.accent)
+    .text_color(t.accent_text)
+    .text_size(sized(10.5))
+    .child(label)
 }
 
 function invocation(command: SlashCommand): string {

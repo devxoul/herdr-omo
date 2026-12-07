@@ -298,9 +298,109 @@ describe('streamed events', () => {
     ])
   })
 
-  test('reload the history after a new session starts', () => {
-    feed({ type: 'response', command: 'new_session', success: true })
-    expect(sent).toEqual([{ type: 'get_messages', id: 'history' }])
+  test('start over when another session replaces this one', () => {
+    feed(
+      { type: 'message_start', message: { role: 'user', content: 'hi' } },
+      { type: 'session_replaced', durableSessionId: 's2', cwd: '/path/to/project', sessionName: 'copy' },
+    )
+    expect(tab.items).toEqual([])
+    expect(tab.sessionName).toBe('copy')
+    expect(sent).toEqual([{ type: 'get_tree', id: 'tree' }])
+  })
+})
+
+describe('session navigation', () => {
+  const userEntry = (id: string, text: string) => ({
+    type: 'message',
+    id,
+    parentId: null,
+    message: { role: 'user', content: [{ type: 'text', text }] },
+  })
+
+  test('names each message by the entry omo stored it as', () => {
+    feed(
+      { type: 'message_start', message: { role: 'user', content: 'hi' } },
+      { type: 'entry_appended', entry: { type: 'custom', id: 'c1', parentId: null } },
+      { type: 'entry_appended', entry: userEntry('u1', 'hi') },
+    )
+    expect(tab.items).toEqual([{ kind: 'user', text: 'hi', entryId: 'u1' }])
+  })
+
+  test('names stored history from the tree', () => {
+    feed(
+      {
+        type: 'response',
+        command: 'get_tree',
+        success: true,
+        data: { tree: [{ entry: userEntry('u1', 'hi'), children: [], label: 'start' }], leafId: 'u1' },
+      },
+      {
+        type: 'response',
+        command: 'get_messages',
+        success: true,
+        data: { messages: [{ role: 'user', content: 'hi' }] },
+      },
+    )
+    expect(tab.items).toEqual([{ kind: 'user', text: 'hi', entryId: 'u1' }])
+    expect(tab.labels.get('u1')).toBe('start')
+  })
+
+  test('retries a prompt from just before it, naming the transcript before asking again', () => {
+    tab.resend('u1', 'hi')
+    const navigate = sent.pop() as { id: string }
+    expect(navigate).toMatchObject({ type: 'navigate_tree', entryId: 'u1' })
+
+    feed({ type: 'response', id: navigate.id, command: 'navigate_tree', success: true, data: { editorText: 'hi' } })
+    const tree = sent.pop() as { id: string }
+    expect(sent).toEqual([{ type: 'get_messages', id: 'messages' }])
+    expect(tree.type).toBe('get_tree')
+
+    feed({ type: 'response', id: tree.id, command: 'get_tree', success: true, data: { tree: [], leafId: null } })
+    expect(sent.at(-1)).toEqual({ type: 'prompt', message: 'hi' })
+  })
+
+  test('never runs a follow-up for an answer replayed from an earlier copy', () => {
+    feed({ type: 'response', id: 'homo-1-1', command: 'navigate_tree', success: true, data: { editorText: 'hi' } })
+    expect(sent).toEqual([])
+  })
+
+  test('opens the tree at the current position and navigates to the pick', () => {
+    typed = '/tree'
+    tab.submit(cx)
+    const request = sent.pop() as { id: string }
+    const tree = [{ entry: userEntry('u1', 'hi'), children: [] }]
+    feed({ type: 'response', id: request.id, command: 'get_tree', success: true, data: { tree, leafId: 'u1' } })
+    expect(tab.navPicker).toMatchObject({ kind: 'tree', at: 0, rows: [{ id: 'u1', text: 'user: hi', current: true }] })
+
+    tab.submit(cx)
+    expect(tab.navPicker).toBeNull()
+    expect(sent.at(-1)).toMatchObject({ type: 'navigate_tree', entryId: 'u1' })
+  })
+
+  test.each([
+    ['/export', { type: 'export_html' }],
+    ['/export out/session.html', { type: 'export_html', outputPath: 'out/session.html' }],
+    ['/export session.JSONL', { type: 'export_jsonl', outputPath: 'session.JSONL' }],
+    ['/clone', { type: 'clone' }],
+    ['/resume', { type: 'prompt', message: '/herdr-omo-sessions' }],
+  ])('%s', (input, command) => {
+    typed = input
+    tab.submit(cx)
+    expect(sent).toEqual([command])
+  })
+
+  test('sets and clears a label', () => {
+    tab.startEdit('label', 'u1', '', cx)
+    typed = 'checkpoint'
+    tab.submit(cx)
+    tab.startEdit('label', 'u1', 'checkpoint', cx)
+    typed = ''
+    tab.submit(cx)
+    expect(sent).toEqual([
+      { type: 'set_label', entryId: 'u1', label: 'checkpoint' },
+      { type: 'set_label', entryId: 'u1' },
+    ])
+    expect(tab.labels.has('u1')).toBe(false)
   })
 })
 
@@ -756,7 +856,7 @@ describe('command menu', () => {
       { name: 'goal', source: 'extension', syntax: 'slash' },
     ]
     typed = '/ne'
-    expect(tab.menuRows().map((c) => c.label)).toEqual(['/new', '/renew'])
+    expect(tab.menuRows().map((c) => c.label)).toEqual(['/new', '/clone', '/renew'])
   })
 
   test('keeps $skills and /commands apart', () => {
