@@ -72,6 +72,21 @@ describe('bridge', () => {
     second.close()
   })
 
+  test('relays eval cell polling without keeping it in the history', async () => {
+    const { port } = await startBridge([])
+    const first = await connect(port)
+    first.send({ type: 'eval_cells.list', id: 'eval-cells' })
+    await first.next((l) => l.startsWith('{"id":"eval-cells"'))
+    first.send({ type: 'prompt', message: 'after' })
+    await first.next((l) => l.includes('"after"'))
+
+    const second = await connect(port)
+    await second.next((l) => l.includes('"after"'))
+    expect(second.lines.some((l) => l.includes('eval'))).toBe(false)
+    first.close()
+    second.close()
+  })
+
   test.each([
     ['the last message is the prompt', [{ role: 'user', content: 'hi' }]],
     ['the last message is a tool result', [{ role: 'toolResult', toolCallId: 't1', content: 'ok' }]],

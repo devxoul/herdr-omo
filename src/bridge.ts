@@ -55,7 +55,7 @@ const server = Bun.listen<undefined>({
       for (const line of data.toString().split('\n')) {
         if (!line.trim()) continue
         // An API key goes to omo only: the history is replayed to every tab that connects.
-        if (!line.startsWith('{"type":"login_api_key"')) record(line)
+        if (!line.startsWith('{"type":"login_api_key"') && !isEvalCellsTraffic(line)) record(line)
         omo.stdin.write(`${line}\n`)
       }
       omo.stdin.flush()
@@ -95,7 +95,7 @@ for await (const chunk of omo.stdout) {
     if (line.startsWith('{"type":"session_replaced"')) replaced(line)
     else if (line.includes(`"statusKey":"${THEME_STATUS}"`)) theme = line
     // Filling the composer is a one-off act: replayed to a reconnecting tab, it would overwrite what was typed since.
-    if (line.includes('"method":"set_editor_text"')) broadcast(line)
+    if (line.includes('"method":"set_editor_text"') || isEvalCellsTraffic(line)) broadcast(line)
     else record(line)
     if (line.startsWith('{"id":"history"')) resumeIfInterrupted(line)
   }
@@ -158,6 +158,12 @@ function record(line: string) {
 
 function broadcast(line: string) {
   for (const socket of pending.keys()) send(socket, `${line}\n`)
+}
+
+// The tab polls eval cells while their panel is open; a replay has no use for the snapshots and they would pile up
+// in the history. The tab writes these commands with `type` first and answers carry its `eval-cells` ids first.
+function isEvalCellsTraffic(line: string): boolean {
+  return line.startsWith('{"type":"eval_cells.') || line.startsWith('{"id":"eval-cells')
 }
 
 // Bun sockets write partially under backpressure; keep the rest and finish on drain.

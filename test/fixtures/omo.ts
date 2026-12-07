@@ -1,6 +1,6 @@
 // Stands in for the omo CLI. Every invocation's argv and stdin lines go to $FAKE_OMO_LOG as JSON lines.
 // `omo --mode rpc` answers `get_messages` with $FAKE_OMO_HISTORY (a JSON message list), replaces its session on
-// `new_session` as omo announces it, and echoes every other command.
+// `new_session` as omo announces it, answers `eval_cells.*` with no cells, and echoes every other command.
 import { appendFileSync } from 'node:fs'
 
 const log = (entry: object) => appendFileSync(process.env.FAKE_OMO_LOG!, `${JSON.stringify(entry)}\n`)
@@ -25,6 +25,8 @@ for await (const chunk of Bun.stdin.stream()) {
       out({ type: 'tool_hook_status', hook: 'noise' })
     } else if (command.type === 'new_session')
       out({ type: 'session_replaced', durableSessionId: 'replacement', cwd: process.cwd() })
+    else if (command.type.startsWith('eval_cells.'))
+      out({ id: command.id, type: 'response', command: command.type, success: true, data: [] })
     else out({ type: 'echo', command })
   }
 }

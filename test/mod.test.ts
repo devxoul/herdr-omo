@@ -18,7 +18,17 @@ let paneList: object[] = []
 let tabList: object[] = []
 let store: Record<string, unknown> = {}
 mock.module('herdr', () => ({
-  ...outsideHerdr(['checking', 'exec', 'home', 'nextCommand', 'props', 'settings', 'theme']),
+  ...outsideHerdr([
+    'appHome',
+    'checking',
+    'exec',
+    'home',
+    'nextCommand',
+    'props',
+    'settings',
+    'theme',
+    'writeTextFile',
+  ]),
   panes: () => paneList,
   spaces: () => [{ tabs: tabList }],
   shared: (key: string) => store[key],
@@ -31,7 +41,7 @@ mock.module('herdr', () => ({
   ],
   run: (name: string, args: unknown) => ran.push([name, args]),
 }))
-mock.module('gpui-kit', () => ({ ...outsideHerdr(['div']), View: class {} }))
+mock.module('gpui-kit', () => ({ ...outsideHerdr(['div', 'image']), View: class {} }))
 mock.module('gpui-base', () =>
   outsideHerdr(['h_flex', 'Input', 'InputState', 'ScrollHandle', 'Textarea', 'TextareaState', 'TextView', 'v_flex']),
 )
@@ -242,7 +252,12 @@ describe('streamed events', () => {
     feed({ type: 'compaction_start', reason: 'threshold' })
     expect(tab.activity()).toBe('Auto-compacting…')
 
-    feed({ type: 'compaction_end', reason: 'threshold', result: { tokensBefore: 150_000 }, aborted: false })
+    feed({
+      type: 'compaction_end',
+      reason: 'threshold',
+      result: { summary: 'Earlier work', tokensBefore: 150_000 },
+      aborted: false,
+    })
     feed({ type: 'compaction_start', reason: 'manual' })
     feed({ type: 'compaction_end', reason: 'manual', result: null, aborted: true })
     feed({ type: 'compaction_start', reason: 'manual' })
@@ -259,7 +274,7 @@ describe('streamed events', () => {
     )
     expect(tab.activity()).toBeNull()
     expect(tab.items).toEqual([
-      { kind: 'notice', text: 'Compacted from 150K tokens.' },
+      { kind: 'summary', label: 'Compacted from 150K tokens', text: 'Earlier work' },
       { kind: 'notice', text: 'Compaction cancelled.' },
       { kind: 'error', text: 'Compaction failed: quota' },
       { kind: 'error', text: 'No model' },
@@ -772,7 +787,7 @@ describe('stored history', () => {
         ],
       },
       { role: 'toolResult', toolCallId: 't1', content: 'contents' },
-      { role: 'custom' },
+      { role: 'custom', customType: 'environment-context', content: 'hidden', display: false },
     ]
     feed({ type: 'agent_start' }, { type: 'response', command: 'get_messages', success: true, data: { messages } })
 
@@ -790,6 +805,141 @@ describe('stored history', () => {
       { kind: 'tool', id: 't1', name: 'read', args: { path: 'a.ts' }, done: true, error: false, result: 'contents' },
       { kind: 'assistant', blocks: [{ type: 'text', text: 'Done.' }] },
     ])
+  })
+
+  test('shows a prompt that invoked skills as their chips and what the person wrote', () => {
+    const content =
+      'The user explicitly invoked the "debugging" skill.\n\n<skill-instruction name="debugging" location="/s/SKILL.md">\nSteps\n</skill-instruction>\n\n<user-request>\nfix it\n</user-request>'
+    feed({ type: 'response', command: 'get_messages', success: true, data: { messages: [{ role: 'user', content }] } })
+    expect(tab.items).toEqual([
+      { kind: 'skill', names: ['debugging'] },
+      { kind: 'user', text: 'fix it' },
+    ])
+  })
+
+  test('shows summaries and displayed extension messages', () => {
+    const messages: StoredMessage[] = [
+      { role: 'compactionSummary', summary: 'Earlier work', tokensBefore: 150_000 },
+      { role: 'branchSummary', summary: 'Tried another way' },
+      { role: 'custom', customType: 'goal', content: 'Goal set', display: true },
+    ]
+    feed({ type: 'response', command: 'get_messages', success: true, data: { messages } })
+
+    expect(tab.items).toEqual([
+      { kind: 'summary', label: 'Compacted from 150K tokens', text: 'Earlier work' },
+      { kind: 'summary', label: 'Branch summary', text: 'Tried another way' },
+      { kind: 'summary', label: 'goal', text: 'Goal set' },
+    ])
+  })
+})
+
+describe('transcript rendering', () => {
+  test('streams a running tool output, whole each time, then keeps its details and images', () => {
+    const update = (text: string) => ({
+      type: 'tool_execution_update',
+      toolCallId: 't1',
+      toolName: 'bash',
+      partialResult: { content: [{ type: 'text', text }] },
+    })
+    feed(
+      { type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: {} },
+      update('one'),
+      update('one\ntwo'),
+    )
+    expect(tab.items[0]).toMatchObject({ done: false, result: 'one\ntwo' })
+
+    const image = { type: 'image', data: 'aGk=', mimeType: 'image/png' }
+    feed({
+      type: 'tool_execution_end',
+      toolCallId: 't1',
+      result: { content: [{ type: 'text', text: 'done' }, image], details: { exitCode: 0 } },
+    })
+    feed(update('late'))
+    expect(tab.items[0]).toMatchObject({
+      done: true,
+      result: 'done',
+      details: { exitCode: 0 },
+      images: [{ data: 'aGk=', mimeType: 'image/png' }],
+    })
+    expect(tab.mediaQueue).toEqual([{ key: 't1-0', image: { data: 'aGk=', mimeType: 'image/png' } }])
+  })
+
+  test('shows invoked skills, compactions and displayed extension messages', () => {
+    feed(
+      { type: 'skill_invocation', skills: [{ name: 'debugging', path: '/s/SKILL.md', syntax: 'dollar' }] },
+      { type: 'compaction_end', reason: 'threshold', result: { summary: 'So far', tokensBefore: 900 }, aborted: false },
+      {
+        type: 'compaction_end',
+        reason: 'overflow',
+        result: null,
+        aborted: false,
+        errorMessage: 'Compaction failed: quota',
+      },
+      { type: 'message_start', message: { role: 'custom', customType: 'note', content: 'shown', display: true } },
+      { type: 'message_start', message: { role: 'custom', customType: 'ctx', content: 'hidden', display: false } },
+    )
+    expect(tab.items).toEqual([
+      { kind: 'skill', names: ['debugging'] },
+      { kind: 'summary', label: 'Compacted from 900 tokens', text: 'So far' },
+      { kind: 'error', text: 'Compaction failed: quota' },
+      { kind: 'summary', label: 'note', text: 'shown' },
+    ])
+  })
+
+  test('folds every tool or thinking block at once, dropping folds set by hand', () => {
+    tab.toggle('tool-a', cx)
+    tab.toggle('think-b', cx)
+    tab.toggleAll('tools', cx)
+    expect(tab.toolsExpanded).toBe(true)
+    expect([...tab.expanded]).toEqual(['think-b'])
+    expect(tab.isOpen('tool-a', tab.toolsExpanded)).toBe(true)
+
+    tab.toggleAll('thinking', cx)
+    expect(tab.expanded.size).toBe(0)
+  })
+
+  test('copies the last reply that has text', () => {
+    let copied = ''
+    const clip = { notify() {}, write_to_clipboard: (text: string) => (copied = text), timer: { after() {} } } as never
+    feed(
+      { type: 'message_start', message: { role: 'assistant' } },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_start', contentIndex: 0 } },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 0, delta: 'Answer' } },
+      { type: 'message_end', message: { role: 'assistant' } },
+      { type: 'message_start', message: { role: 'assistant' } },
+      { type: 'message_update', assistantMessageEvent: { type: 'thinking_start', contentIndex: 0 } },
+    )
+    tab.copyLastReply(clip)
+    expect(copied).toBe('Answer')
+    expect(tab.flash).toBe('Copied the last reply')
+  })
+
+  test('polls eval cells while their panel is open, in the shape the bridge leaves out of its history', () => {
+    tab.toggleEvalCells(cx)
+    expect(sent).toEqual([{ type: 'eval_cells.list', id: 'eval-cells' }])
+    expect(JSON.stringify(sent[0]).startsWith('{"type":"eval_cells.')).toBe(true)
+
+    const cell = { cellId: 'c1', language: 'js', state: 'detached', startedAtMs: 0, summary: 'Build' }
+    feed({ id: 'eval-cells', type: 'response', command: 'eval_cells.list', success: true, data: [cell] })
+    tab.peekEvalCell(tab.evalCells[0]!, cx)
+    feed({
+      type: 'response',
+      command: 'eval_cells.stop',
+      success: true,
+      data: { ...cell, state: 'cancelled', outputTail: 'bye' },
+    })
+    expect(tab.peeked).toMatchObject({ state: 'cancelled', outputTail: 'bye' })
+    expect(tab.evalCells[0]!.state).toBe('cancelled')
+
+    feed({
+      type: 'response',
+      command: 'eval_cells.list',
+      success: false,
+      errorCode: 'eval_cells_unavailable',
+      error: 'x',
+    })
+    expect(tab.evalError).toBe('This session has no eval tool.')
+    expect(tab.items).toEqual([])
   })
 })
 

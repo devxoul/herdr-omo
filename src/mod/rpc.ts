@@ -1,7 +1,9 @@
 // The slice of omo's `--mode rpc` protocol this tab reads and writes
 // (senpi packages/coding-agent/src/modes/rpc/rpc-types.ts).
 
-export type Content = string | { type: string; text?: string }[] | undefined
+// Classic `--mode rpc` (the bridge's) never applies `media_placeholders`, so tool-result images arrive inline as
+// `{type: 'image', data, mimeType}`.
+export type Content = string | { type: string; text?: string; data?: string; mimeType?: string }[] | undefined
 
 export interface QuestionSpec {
   id: string
@@ -83,6 +85,9 @@ interface Message {
   content?: Content
   model?: string
   errorMessage?: string
+  // A `custom` message (an extension's) shows only when `display` is set.
+  customType?: string
+  display?: boolean
 }
 
 export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
@@ -107,9 +112,11 @@ export type StoredMessage =
         | { type: 'toolCall'; id: string; name: string; arguments?: Record<string, unknown> }
       )[]
     }
-  | { role: 'toolResult'; toolCallId: string; content: Content; isError?: boolean }
+  | { role: 'toolResult'; toolCallId: string; content: Content; isError?: boolean; details?: unknown }
   | ({ role: 'bashExecution'; excludeFromContext?: boolean } & BashResult & { command: string })
-  | { role: 'custom' }
+  | { role: 'custom'; customType: string; content: Content; display: boolean }
+  | { role: 'branchSummary'; summary: string }
+  | { role: 'compactionSummary'; summary: string; tokensBefore: number }
 
 // A `bash` command's outcome; exitCode is absent when the run was cancelled.
 export interface BashResult {
@@ -135,6 +142,16 @@ export interface TreeNode {
   label?: string
 }
 
+// A detached eval cell, as `eval_cells.list` / `eval_cells.peek` / `eval_cells.stop` describe it.
+export interface EvalCell {
+  cellId: string
+  language: string
+  state: 'queued' | 'running' | 'detached' | 'completed' | 'failed' | 'cancelled'
+  startedAtMs: number
+  summary?: string
+  outputTail?: string
+}
+
 export type AssistantEvent =
   | { type: 'text_start' | 'thinking_start'; contentIndex: number }
   | { type: 'text_delta' | 'thinking_delta'; contentIndex: number; delta: string }
@@ -156,15 +173,17 @@ export type Event =
       type: 'tool_execution_update'
       toolCallId: string
       toolName: string
-      partialResult?: { details?: { progress?: { activity?: unknown } } }
+      // The output so far, whole each time, and the tool's progress.
+      partialResult?: { content?: Content; details?: { progress?: { activity?: unknown } } }
     }
   | {
       type: 'tool_execution_end'
       toolCallId: string
       isError?: boolean
-      result?: { content?: Content }
+      result?: { content?: Content; details?: unknown }
       parentToolCallId?: string
     }
+  | { type: 'skill_invocation'; skills: { name: string; path: string; syntax: 'slash' | 'dollar' }[] }
   | {
       type: 'tool_hook_status'
       phase: 'start' | 'update' | 'end'
@@ -197,6 +216,15 @@ export type Event =
   | { type: 'response'; command: 'get_messages'; success: true; data: { messages: StoredMessage[] } }
   | { type: 'response'; command: 'get_commands'; success: true; data: { commands: SlashCommand[] } }
   | { type: 'response'; id?: string; command: 'get_session_stats'; success: true; data: SessionStats }
+  | { type: 'response'; command: 'eval_cells.list'; success: true; data: EvalCell[] }
+  | { type: 'response'; command: 'eval_cells.peek' | 'eval_cells.stop'; success: true; data: EvalCell }
+  | {
+      type: 'response'
+      command: 'eval_cells.list' | 'eval_cells.peek' | 'eval_cells.stop'
+      success: false
+      error?: string
+      errorCode?: string
+    }
   | {
       type: 'response'
       command: 'get_state'
@@ -315,7 +343,7 @@ export type Event =
   | {
       type: 'compaction_end'
       reason: CompactionReason
-      result: { tokensBefore: number } | null
+      result: { summary: string; tokensBefore: number } | null
       aborted: boolean
       errorMessage?: string
     }
@@ -470,6 +498,9 @@ export type Command =
   | { type: 'set_label'; entryId: string; label?: string }
   | { type: 'switch_session'; sessionPath: string }
   | { type: 'export_html' | 'export_jsonl'; outputPath?: string }
+  | { type: 'eval_cells.list'; id: string }
+  | { type: 'eval_cells.peek'; id: string; cellId: string; tailBytes?: number }
+  | { type: 'eval_cells.stop'; id: string; cellId: string }
   | { type: 'compact'; customInstructions?: string }
   | { type: 'set_session_name'; name: string }
   | ({ type: 'extension_ui_response'; id: string } & AnswerResponse)

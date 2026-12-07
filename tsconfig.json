@@ -9,5 +9,5 @@
     "types": ["bun"]
   },
   "include": ["src", "test"],
-  "exclude": ["src/mod", "test/mod.test.ts", "test/composer.test.ts"]
+  "exclude": ["src/mod", "test/mod.test.ts", "test/composer.test.ts", "test/tools.test.ts"]
 }

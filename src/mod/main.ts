@@ -8,9 +8,10 @@ import type { Socket } from 'net'
 
 import { h_flex, ScrollHandle, Textarea, TextareaState, TextView, v_flex } from 'gpui-base'
 import type { TextViewElement, TextViewSelection } from 'gpui-base'
-import { div, View } from 'gpui-kit'
+import { div, image, View } from 'gpui-kit'
 import type { AsyncContext, ClickEvent, Context, Element, Entity, KeyEvent, NativeElement } from 'gpui-kit'
 import {
+  appHome,
   checking,
   commands,
   exec,
@@ -25,6 +26,7 @@ import {
   shared,
   spaces,
   theme,
+  writeTextFile,
 } from 'herdr'
 
 import {
@@ -39,6 +41,7 @@ import {
   shellRun,
 } from './composer'
 import type { Attachment } from './composer'
+import { evalCellsPanel, isLive } from './eval-cells'
 import { jobArea, statusLine, widgetBlock } from './extension-ui'
 import type { Widget } from './extension-ui'
 import { glyphOf, inlineRuns, wrapRuns } from './inline'
@@ -59,6 +62,7 @@ import type {
   Command,
   CompactionReason,
   Content,
+  EvalCell,
   Event,
   Image,
   Model,
@@ -80,6 +84,8 @@ import type { PickerRow } from './sessions'
 import { SettingsPanel } from './settings'
 import { compactionLabel, contextText, fallbackExhausted, formatTokens, retryLabel, usageText } from './status'
 import type { Retry } from './status'
+import { diffView, imagesOf, todoView, toolBody } from './tools'
+import type { ResultImage, ToolBody } from './tools'
 
 const RECOMMENDED = /\s*\(recommended\)\s*/i
 // Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
@@ -115,6 +121,18 @@ const QUEUE_KEYS = [
   { keystroke: 'alt-enter', action: 'omo_follow_up', context: 'OmoComposer > Input' },
   { keystroke: 'alt-up', action: 'omo_dequeue', context: 'OmoComposer > Input' },
 ]
+// The TUI's transcript chords (docs/keybindings.md): app.tools.expand, app.thinking.toggle, app.message.copy,
+// tui.altScreen.search, tui.altScreen.previousPrompt and nextPrompt. Herdr binds none of them.
+const TRANSCRIPT_KEYS = {
+  'ctrl-o': 'tools',
+  'ctrl-t': 'thinking',
+  'ctrl-x': 'copy',
+  'ctrl-shift-f': 'search',
+  'ctrl-shift-up': 'previous-prompt',
+  'ctrl-shift-down': 'next-prompt',
+} as const
+// Tool-result images, decoded to files for image(), which draws only from a path relative to Herdr's home.
+const MEDIA_DIR = 'omo-media'
 
 // theme() resolves every name to a hex color but is typed as plain strings.
 export type Theme = Record<string, `#${string}`>
@@ -145,6 +163,8 @@ type Tool = {
   done: boolean
   error?: boolean
   result?: string
+  details?: unknown
+  images?: ResultImage[]
 }
 // A `!cmd` run: its output streams in until omo answers the command.
 type Bash = {
@@ -163,6 +183,9 @@ type Item =
   | { kind: 'user'; text: string; images?: number; entryId?: string }
   | { kind: 'error' | 'warning' | 'notice'; text: string }
   | { kind: 'assistant'; blocks: (Block | undefined)[]; entryId?: string }
+  // A compaction's or branch's summary, or an extension's message, labeled and folded like thinking.
+  | { kind: 'summary'; label: string; text: string }
+  | { kind: 'skill'; names: string[] }
   | Tool
   | Bash
 type Message = Extract<Item, { kind: 'user' | 'assistant' }>
@@ -204,7 +227,32 @@ export default class OmoTab extends View {
   draft: string | null = null
   connection: 'connecting' | 'connected' | 'reconnecting' | 'failed' = 'connecting'
   failure: string | null = null
+  // Rows the reader folded or unfolded by hand, away from the default: open while toolsExpanded / thinkingExpanded (the
+  // TUI's ctrl+o and ctrl+t), else closed. A global toggle drops the hand-set ones of its kind.
   expanded = new Set<string>()
+  toolsExpanded = false
+  thinkingExpanded = false
+  // Transcript search: null while closed. Matches are the rows whose text holds the query, in transcript order.
+  search: TextareaState | null = null
+  searchMatches: string[] = []
+  searchAt: string | null = null
+  // Each row's key by position, and its text, as the last render placed them.
+  rowKeys: string[] = []
+  rowIndex = new Map<string, number>()
+  rowTexts = new Map<string, () => string>()
+  // A row to scroll to the top of the view. scroll_to_item reveals with the least scrolling, so a row below the view
+  // is reached by first scrolling to the end, then back up to it.
+  revealing: { key: string; fromEnd: boolean } | null = null
+  // Decoded tool-result images by `<toolCallId>-<index>`: their image() path and size once written, null while
+  // writing, false if it failed.
+  media = new Map<string, { path: string; width: number; height: number } | null | false>()
+  mediaQueue: { key: string; image: ResultImage }[] = []
+  evalOpen = false
+  evalCells: EvalCell[] = []
+  evalError: string | null = null
+  peeked: EvalCell | null = null
+  evalPolled = 0
+  flash: string | null = null
   socket: Socket | null = null
   scroll!: ScrollHandle
   // Whether the transcript follows new output: until the reader scrolls up, and again once they are back at the end.
@@ -369,6 +417,10 @@ export default class OmoTab extends View {
       this.scrolled(cx)
       this.syncTabName()
       if (this.jobsExpiry !== null && Date.now() >= this.jobsExpiry) cx.notify()
+      this.saveMedia(cx)
+      this.pollEvalCells()
+      // The second step of a reveal needs a frame after the first has run.
+      if (this.revealing) cx.notify()
     })
     cx.spawn(async (cx) => {
       for (;;) {
@@ -632,6 +684,9 @@ export default class OmoTab extends View {
     this.editing = null
     this.runningBash = null
     this.messages = []
+    this.mediaQueue = []
+    this.revealing = null
+    this.searchAt = null
     this.clearRunning()
   }
 
@@ -691,11 +746,13 @@ export default class OmoTab extends View {
     switch (msg.type) {
       case 'message_start': {
         const m = msg.message
+        // Its skills came just before, as skill_invocation.
         if (m.role === 'user') this.addUser(userItem(m.content))
         else if (m.role === 'assistant') {
           this.startAssistant()
           this.model = m.model ?? this.model
-        }
+        } else if (m.role === 'custom' && m.display)
+          this.items.push({ kind: 'summary', label: m.customType ?? 'custom', text: textOf(m.content) })
         break
       }
       // Names the message just stored: the newest one of its kind not named yet.
@@ -745,6 +802,8 @@ export default class OmoTab extends View {
         this.runningTools.set(msg.toolCallId, this.toolTitle)
         break
       case 'tool_execution_update': {
+        const tool = this.tools.get(msg.toolCallId)
+        if (tool && !tool.done && msg.partialResult?.content) tool.result = textOf(msg.partialResult.content)
         const activity = msg.partialResult?.details?.progress?.activity
         if (!this.runningTools.has(msg.toolCallId) || typeof activity !== 'string' || !activity) break
         this.toolTitle = toolLabel(msg.toolName, { command: activity })
@@ -752,7 +811,7 @@ export default class OmoTab extends View {
         break
       }
       case 'tool_execution_end':
-        this.finishTool(msg.toolCallId, msg.isError, msg.result?.content)
+        this.finishTool(msg.toolCallId, msg.isError, msg.result?.content, msg.result?.details)
         // An answer-later question's call ends as soon as it is asked; questions close on question_resolved.
         for (const ask of this.asks)
           if (ask.method !== 'question' && ask.toolCallId === msg.toolCallId) this.settle(ask.id)
@@ -771,6 +830,9 @@ export default class OmoTab extends View {
       case 'session_info_changed':
         this.sessionName = msg.name ?? null
         break
+      case 'skill_invocation':
+        this.items.push({ kind: 'skill', names: msg.skills.map((s) => s.name) })
+        break
       case 'agent_start':
         this.busy = true
         this.clearRunning()
@@ -787,8 +849,7 @@ export default class OmoTab extends View {
         this.compacting = null
         this.statsStale = true
         this.manualCompactionEnded = msg.reason === 'manual'
-        if (msg.result)
-          this.items.push({ kind: 'notice', text: `Compacted from ${formatTokens(msg.result.tokensBefore)} tokens.` })
+        if (msg.result) this.items.push(compactionSummary(msg.result.summary, msg.result.tokensBefore))
         else if (msg.aborted) this.items.push({ kind: 'notice', text: 'Compaction cancelled.' })
         else this.items.push({ kind: 'error', text: msg.errorMessage ?? 'Compaction failed.' })
         break
@@ -965,8 +1026,14 @@ export default class OmoTab extends View {
           if (!msg.success && !this.manualCompactionEnded)
             this.items.push({ kind: 'error', text: msg.error ?? 'compact failed' })
           this.manualCompactionEnded = false
-          // A draft for a question that closed meanwhile is refused; its question_resolved already cleared the card.
-        } else if (!msg.success && msg.command !== 'extension_ui_progress')
+        } else if (
+          msg.command === 'eval_cells.list' ||
+          msg.command === 'eval_cells.peek' ||
+          msg.command === 'eval_cells.stop'
+        )
+          this.evalCellsAnswered(msg)
+        // A draft for a question that closed meanwhile is refused; its question_resolved already cleared the card.
+        else if (!msg.success && msg.command !== 'extension_ui_progress')
           this.items.push({ kind: 'error', text: explainFailure(msg.error ?? `${msg.command} failed`) })
         if (then && msg.success) then(msg)
         break
@@ -1005,7 +1072,10 @@ export default class OmoTab extends View {
     const shown = this.messages.filter((items) => messageText(items))
     const ids = alignEntries(
       shown.map((items) => ({ role: items[0]!.kind, text: messageText(items) })),
-      activeMessages(this.tree.tree, this.tree.leafId).filter((m) => m.text),
+      // A user message's text as shown: without the instructions of the skills it invoked (userItem).
+      activeMessages(this.tree.tree, this.tree.leafId)
+        .filter((m) => m.text)
+        .map((m) => (m.role === 'user' ? { ...m, text: skillPrompt(m.text).text } : m)),
     )
     shown.forEach((items, i) => {
       for (const item of items) item.entryId = ids[i] ?? item.entryId
@@ -1021,8 +1091,11 @@ export default class OmoTab extends View {
   loadMessages(messages: StoredMessage[]) {
     this.reset()
     for (const m of messages) {
-      if (m.role === 'user') this.addUser(userItem(m.content))
-      else if (m.role === 'bashExecution') {
+      if (m.role === 'user') {
+        const { skills } = skillPrompt(textOf(m.content))
+        if (skills.length) this.items.push({ kind: 'skill', names: skills })
+        this.addUser(userItem(m.content))
+      } else if (m.role === 'bashExecution') {
         const { command, excludeFromContext, ...result } = m
         const id = `stored-${this.items.length}`
         const excluded = Boolean(excludeFromContext)
@@ -1048,7 +1121,12 @@ export default class OmoTab extends View {
         }
         flush()
         if (m.errorMessage) this.items.push({ kind: 'error', text: m.errorMessage })
-      } else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.isError, m.content)
+      } else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.isError, m.content, m.details)
+      else if (m.role === 'compactionSummary') this.items.push(compactionSummary(m.summary, m.tokensBefore))
+      else if (m.role === 'branchSummary')
+        this.items.push({ kind: 'summary', label: 'Branch summary', text: m.summary })
+      else if (m.role === 'custom' && m.display)
+        this.items.push({ kind: 'summary', label: m.customType, text: textOf(m.content) })
     }
     this.nameMessages()
     if (this.afterLoad) this.items.push({ kind: 'notice', text: this.afterLoad })
@@ -1070,9 +1148,44 @@ export default class OmoTab extends View {
     this.items.push(tool)
   }
 
-  finishTool(id: string, isError: boolean | undefined, content: Content) {
+  finishTool(id: string, isError: boolean | undefined, content: Content, details?: unknown) {
     const tool = this.tools.get(id)
-    if (tool) Object.assign(tool, { done: true, error: Boolean(isError), result: textOf(content) })
+    if (!tool) return
+    Object.assign(tool, { done: true, error: Boolean(isError), result: textOf(content) })
+    if (details !== undefined) tool.details = details
+    const images = imagesOf(content)
+    if (!images.length) return
+    tool.images = images
+    images.forEach((image, i) => {
+      if (!this.media.has(`${id}-${i}`)) this.mediaQueue.push({ key: `${id}-${i}`, image })
+    })
+  }
+
+  // Writes queued images out as files: the base64 as text (all a mod can write), then decoded beside it. A file
+  // already there, from an earlier load of the same session, is used as is.
+  saveMedia(cx: AsyncContext) {
+    for (const {
+      key,
+      image: { data, mimeType },
+    } of this.mediaQueue.splice(0)) {
+      const relative = `${MEDIA_DIR}/${safeName(this.key)}/${safeName(key)}.${mimeType.split('/')[1]?.replace(/\W/g, '') || 'img'}`
+      const path = `${appHome()}/${relative}`
+      const dir = path.slice(0, path.lastIndexOf('/'))
+      this.media.set(key, null)
+      cx.spawn(async (cx) => {
+        const sh = (script: string) => exec('/bin/sh', ['-c', script, 'sh', dir, path], { timeout: 10_000 })
+        if ((await sh('mkdir -p "$1" && test -s "$2"')).code !== 0) {
+          await writeTextFile(`${path}.b64`, data, null).catch(() => null)
+          await sh('base64 -d -i "$2.b64" -o "$2"; rm -f "$2.b64"')
+        }
+        const size = await sh('sips -g pixelWidth -g pixelHeight "$2"')
+        const [width, height] = ['pixelWidth', 'pixelHeight'].map((f) =>
+          Number(new RegExp(`${f}: (\\d+)`).exec(size.stdout)?.[1]),
+        )
+        this.media.set(key, width && height ? { path: relative, width, height } : false)
+        cx.notify()
+      })
+    }
   }
 
   // The title omo's TUI gives its terminal (InteractiveMode.applyTerminalTitle), layer over layer: a running tool
@@ -1923,6 +2036,185 @@ export default class OmoTab extends View {
     cx.notify()
   }
 
+  isOpen(id: string, byDefault: boolean): boolean {
+    return byDefault !== this.expanded.has(id)
+  }
+
+  // ctrl+o folds or unfolds every tool row and summary at once, ctrl+t every thinking block, as in the TUI.
+  toggleAll(kind: 'tools' | 'thinking', cx: Context) {
+    const prefixes = kind === 'tools' ? ['tool-', 'summary-'] : ['think-']
+    if (kind === 'tools') this.toolsExpanded = !this.toolsExpanded
+    else this.thinkingExpanded = !this.thinkingExpanded
+    for (const id of this.expanded) if (prefixes.some((p) => id.startsWith(p))) this.expanded.delete(id)
+    cx.notify()
+  }
+
+  transcriptKey(e: KeyEvent, cx: Context) {
+    const action = Object.entries(TRANSCRIPT_KEYS).find(([k]) => chord(k) === chord(e.keystroke))?.[1]
+    if (!action) return
+    if (action === 'tools' || action === 'thinking') this.toggleAll(action, cx)
+    else if (action === 'copy') this.copyLastReply(cx)
+    else if (action === 'search' && this.search) this.closeSearch(cx)
+    else if (action === 'search') this.openSearch(cx)
+    else this.jumpToPrompt(action === 'previous-prompt' ? -1 : 1, cx)
+    cx.stop_propagation()
+  }
+
+  copyLastReply(cx: Context) {
+    const texts = (item: Item | undefined) =>
+      item?.kind === 'assistant'
+        ? item.blocks.flatMap((b) => (b?.type === 'text' && b.text.trim() ? [b.text.trim()] : []))
+        : []
+    const text = texts([...this.items].reverse().find((item) => texts(item).length > 0)).join('\n\n')
+    if (text) cx.write_to_clipboard(text)
+    this.showFlash(text ? 'Copied the last reply' : 'No reply to copy yet', cx)
+  }
+
+  showFlash(text: string, cx: Context) {
+    this.flash = text
+    cx.notify()
+    cx.timer.after(2_000, (cx) => {
+      if (this.flash !== text) return
+      this.flash = null
+      cx.notify()
+    })
+  }
+
+  openSearch(cx: Context) {
+    if (!this.search) {
+      const search = TextareaState.new({ placeholder: 'Search the transcript' })
+      search.set_rows(1)
+      search.on('change', (_e, cx) => {
+        // One line only: Enter and shift+Enter step through matches.
+        if (search.value().includes('\n')) return search.set_value(search.value().replace(/\n/g, ''))
+        this.searchAt = null
+        this.findMatch(0, cx)
+      })
+      search.on('submit', (e, cx) => this.findMatch(e.shift ? -1 : 1, cx))
+      this.search = search
+    }
+    this.search.focus()
+    cx.notify()
+  }
+
+  closeSearch(cx: Context) {
+    this.search?.release()
+    this.search = null
+    this.searchMatches = []
+    this.searchAt = null
+    this.input.focus()
+    cx.notify()
+  }
+
+  // Step 0 takes the first match from the top of the view down (the query changed); 1 and -1 step through the rest.
+  findMatch(step: -1 | 0 | 1, cx: Context) {
+    const matches = this.matchesFor(this.search?.value() ?? '')
+    this.searchMatches = matches
+    const at = this.searchAt ? matches.indexOf(this.searchAt) : -1
+    const top = this.scroll.offset().y
+    this.searchAt =
+      step === 0 || at < 0
+        ? (matches.find((key) => this.rowTop(key) >= top - 1) ?? matches.at(-1) ?? null)
+        : matches[(at + step + matches.length) % matches.length]!
+    if (this.searchAt) this.reveal(this.searchAt)
+    cx.notify()
+  }
+
+  matchesFor(query: string): string[] {
+    const q = query.trim().toLowerCase()
+    if (!q) return []
+    return this.rowKeys.filter((key) => this.rowTexts.get(key)?.().toLowerCase().includes(q))
+  }
+
+  // The TUI's ctrl+shift+up and down: to the person's prompt above or below the top of the view.
+  jumpToPrompt(direction: -1 | 1, cx: Context) {
+    const top = this.scroll.offset().y
+    const prompts = this.rowKeys.filter((key) => {
+      const [, index] = /^row-(\d+)$/.exec(key) ?? []
+      return index !== undefined && this.items[Number(index)]?.kind === 'user'
+    })
+    const target =
+      direction < 0
+        ? prompts.reverse().find((key) => this.rowTop(key) < top - 2)
+        : prompts.find((key) => this.rowTop(key) > top + 2)
+    if (target) this.reveal(target)
+    else if (direction > 0) this.pinned = true
+    cx.notify()
+  }
+
+  rowTop(key: string): number {
+    let y = 0
+    for (const k of this.rowKeys) {
+      if (k === key) return y
+      y += this.rowHeights.get(k) ?? 0
+    }
+    return y
+  }
+
+  reveal(key: string) {
+    this.revealing = { key, fromEnd: this.rowTop(key) > this.scroll.offset().y }
+    this.pinned = false
+  }
+
+  // Runs the reveal's next step against the rows this render built.
+  revealStep(rowCount: number) {
+    const revealing = this.revealing
+    const index = revealing ? this.rowIndex.get(revealing.key) : undefined
+    if (!revealing || index === undefined) this.revealing = null
+    else if (revealing.fromEnd) {
+      this.scroll.scroll_to_item(rowCount - 1)
+      revealing.fromEnd = false
+    } else {
+      this.scroll.scroll_to_item(index)
+      this.revealing = null
+    }
+  }
+
+  toggleEvalCells(cx: Context) {
+    this.evalOpen = !this.evalOpen
+    this.peeked = null
+    this.evalError = null
+    this.pollEvalCells(true)
+    cx.notify()
+  }
+
+  // While the panel is open: the list, and the output of the cell being read, every two seconds.
+  pollEvalCells(now = false) {
+    if (!this.evalOpen || (!now && Date.now() - this.evalPolled < 2_000)) return
+    this.evalPolled = Date.now()
+    this.send({ type: 'eval_cells.list', id: 'eval-cells' })
+    if (this.peeked) this.send({ type: 'eval_cells.peek', id: 'eval-cells-peek', cellId: this.peeked.cellId })
+  }
+
+  peekEvalCell(cell: EvalCell, cx: Context) {
+    this.peeked = this.peeked?.cellId === cell.cellId ? null : cell
+    this.pollEvalCells(true)
+    cx.notify()
+  }
+
+  stopEvalCell(cell: EvalCell, cx: Context) {
+    this.send({ type: 'eval_cells.stop', id: 'eval-cells-stop', cellId: cell.cellId })
+    cx.notify()
+  }
+
+  evalCellsAnswered(
+    msg: Extract<Event, { type: 'response'; command: 'eval_cells.list' | 'eval_cells.peek' | 'eval_cells.stop' }>,
+  ) {
+    if (!msg.success) {
+      if (msg.errorCode === 'eval_cell_not_found') this.peeked = null
+      this.evalError =
+        msg.errorCode === 'eval_cells_unavailable'
+          ? 'This session has no eval tool.'
+          : (msg.error ?? `${msg.command} failed`)
+      return
+    }
+    this.evalError = null
+    if (msg.command === 'eval_cells.list') return void (this.evalCells = msg.data)
+    const cell = msg.data
+    if (this.peeked?.cellId === cell.cellId) this.peeked = cell
+    this.evalCells = this.evalCells.map((c) => (c.cellId === cell.cellId ? { ...c, state: cell.state } : c))
+  }
+
   render() {
     const t = textColors(theme() as Theme, this.omoTheme)
     font = tabFonts()
@@ -1949,10 +2241,14 @@ export default class OmoTab extends View {
         .filter(([, widget]) => widget.below === below)
         .map(([key, widget]) => widgetBlock(t, key, widget, sized, (command, cx) => this.pickWidgetAction(command, cx)))
     this.trackScroll()
+    if (this.revealing) this.pinned = false
     if (this.pinned) {
       this.scroll.scroll_to_item(rows.length - 1)
       this.seen = this.items.length
     }
+    this.revealStep(rows.length)
+    // Matches follow the transcript as it grows; the one selected stays selected.
+    if (this.search) this.searchMatches = this.matchesFor(this.search.value())
     return (
       v_flex()
         .id('omo-tab')
@@ -1968,6 +2264,7 @@ export default class OmoTab extends View {
         .on_window_mouse_up('left', () => (this.dragging = false))
         .on_mouse_up('left', () => this.input.focus())
         .on_drop((e, cx) => this.drop(e.paths, cx))
+        .on_key_down((e, cx) => this.transcriptKey(e, cx))
         .child(
           v_flex()
             .relative()
@@ -1984,6 +2281,7 @@ export default class OmoTab extends View {
                 .children(rows),
             )
             .when(this.unread(), (el) => el.child(this.newMessages(t)))
+            .when(this.search, (el) => el.child(this.searchBar(t, this.search!)))
             .when(this.glyphs.missing.size > 0, (el) => el.child(this.measureGlyphs())),
         )
         .child(
@@ -1992,6 +2290,19 @@ export default class OmoTab extends View {
             .pt(14)
             .pb(14)
             .gap(8)
+            .when(this.evalOpen, (el) =>
+              el.child(
+                evalCellsPanel(t, sized, {
+                  cells: this.evalCells,
+                  peeked: this.peeked,
+                  error: this.evalError,
+                  button: (id, label, onClick) => button(t, id, label, 'small', onClick),
+                  peek: (cell, cx) => this.peekEvalCell(cell, cx),
+                  stop: (cell, cx) => this.stopEvalCell(cell, cx),
+                  close: (cx) => this.toggleEvalCells(cx),
+                }),
+              ),
+            )
             .when(this.ask, (el) => el.child(this.question(t, this.ask!)))
             .children(widgets(false))
             .when(jobs, (el) => el.child(jobArea(t, jobs!, sized)))
@@ -2041,6 +2352,48 @@ export default class OmoTab extends View {
       )
   }
 
+  searchBar(t: Theme, search: TextareaState) {
+    const count = this.searchMatches.length
+    const at = this.searchAt ? this.searchMatches.indexOf(this.searchAt) + 1 : 0
+    const query = search.value().trim()
+    return (
+      h_flex()
+        .id('omo-search')
+        .absolute()
+        .top(8)
+        .right(16)
+        .w(360)
+        .pl(10)
+        .pr(6)
+        .py(4)
+        .gap(6)
+        .items_center()
+        .rounded(10)
+        .bg(t.popover)
+        .border(1)
+        .border_color(t.accent)
+        .shadow_md()
+        // The tab's own mouse-up hands the keyboard to the composer; a click in here keeps it in the search.
+        .on_mouse_up('left', (_e, cx) => cx.stop_propagation())
+        .on_key_down((e, cx) => {
+          if (e.key !== 'escape') return
+          this.closeSearch(cx)
+          cx.stop_propagation()
+        })
+        .child(div().flex_1().min_w_0().child(Textarea.new(search)))
+        .child(
+          div()
+            .flex_none()
+            .text_size(sized(11.5))
+            .text_color(t.dim)
+            .child(count ? `${at}/${count}` : query ? 'No matches' : ''),
+        )
+        .child(button(t, 'omo-search-prev', '↑', 'small', (_e, cx) => this.findMatch(-1, cx)))
+        .child(button(t, 'omo-search-next', '↓', 'small', (_e, cx) => this.findMatch(1, cx)))
+        .child(button(t, 'omo-search-close', '✕', 'small', (_e, cx) => this.closeSearch(cx)))
+    )
+  }
+
   newMessages(t: Theme) {
     return h_flex()
       .absolute()
@@ -2086,14 +2439,21 @@ export default class OmoTab extends View {
     this.rowsOffset = offset
     let y = 0
     let positioned = true
+    this.rowKeys = []
+    this.rowIndex.clear()
+    this.rowTexts.clear()
     // hover: the message (entry id) a pointer over the row shows the actions of.
     const place = (
       key: string,
       number: number,
+      text: () => string,
       build: () => NativeElement | null,
       retained = false,
       hover?: string,
     ) => {
+      this.rowKeys.push(key)
+      this.rowIndex.set(key, rows.length)
+      this.rowTexts.set(key, text)
       const height = this.rowHeights.get(key)
       const prose = `md-${key.slice('row-'.length)}`
       const settled = !pending.some((id) => id === prose || id.startsWith(`${prose}-`))
@@ -2116,6 +2476,7 @@ export default class OmoTab extends View {
       rows.push(
         row
           .id(key)
+          .when(key === this.searchAt, (el) => el.bg(tint(t.accent, '18')))
           .on_size_change((size) => this.rowHeights.set(key, size.height / zoom))
           .when(Boolean(hover), (el) => el.on_hover((over, cx) => this.hover(hover!, over, cx))),
       )
@@ -2131,10 +2492,14 @@ export default class OmoTab extends View {
     const flush = () => {
       const group = tools
       if (group.length)
-        place(`row-tools-${toolsAt}`, rowNumber(toolsAt), () =>
-          column()
-            .pt(12)
-            .child(this.toolGroup(t, group, toolsAt)),
+        place(
+          `row-tools-${toolsAt}`,
+          rowNumber(toolsAt),
+          () => group.map(rowText).join('\n'),
+          () =>
+            column()
+              .pt(12)
+              .child(this.toolGroup(t, group, toolsAt)),
         )
       tools = []
     }
@@ -2161,6 +2526,7 @@ export default class OmoTab extends View {
             return place(
               `row-${i}-${b}`,
               rowNumber(i, b),
+              () => block.text,
               () => row().child(this.thinking(t, block, `think-${i}-${b}`)),
               false,
               item.entryId,
@@ -2183,6 +2549,7 @@ export default class OmoTab extends View {
             place(
               key,
               number,
+              () => markdownText(md),
               () => {
                 if (!retained && !tail) this.retain(key, props)
                 return row().child(drawn ?? markdownBlock(t, `${id}-${k}`, md))
@@ -2202,6 +2569,7 @@ export default class OmoTab extends View {
           place(
             `row-${i}-actions`,
             rowNumber(i, 99),
+            () => '',
             () =>
               column()
                 .pt(6)
@@ -2214,6 +2582,7 @@ export default class OmoTab extends View {
       place(
         `row-${i}`,
         rowNumber(i),
+        () => rowText(item),
         () => {
           const row = this.item(t, item, i)
           return (
@@ -2465,6 +2834,59 @@ export default class OmoTab extends View {
           .text_color(t.dim)
           .text_size(sized(12))
           .child(plain(`notice-${i}`, item.text))
+      case 'summary': {
+        const id = `summary-${i}`
+        const open = this.isOpen(id, this.toolsExpanded)
+        return v_flex()
+          .id(id)
+          .gap(6)
+          .px(12)
+          .py(8)
+          .rounded(10)
+          .bg(t.surface)
+          .border(1)
+          .border_color(t.border)
+          .text_size(sized(12))
+          .child(
+            h_flex()
+              .id(`${id}-toggle`)
+              .gap(6)
+              .items_center()
+              .cursor_pointer()
+              .on_click((_e, cx) => this.toggle(id, cx))
+              .child(
+                div()
+                  .w(10)
+                  .text_color(t.dim)
+                  .child(open ? '▾' : '▸'),
+              )
+              .child(div().font_medium().text_color(t.custom_label).child(item.label)),
+          )
+          .when(open, (el) =>
+            el.child(selectable(`${id}-text`, TextView.markdown(`${id}-text`, item.text).raw_html(false))),
+          )
+      }
+      // The skills a prompt invoked, as the chips the TUI shows above it.
+      case 'skill':
+        return h_flex()
+          .justify_end()
+          .gap(6)
+          .flex_wrap()
+          .children(
+            item.names.map((name) =>
+              h_flex()
+                .h(22)
+                .px(8)
+                .gap(6)
+                .items_center()
+                .rounded(6)
+                .border(1)
+                .border_color(t.accent)
+                .text_size(sized(11.5))
+                .child(div().font_semibold().text_color(t.accent_text).child('skill'))
+                .child(div().child(name)),
+            ),
+          )
     }
   }
 
@@ -2549,7 +2971,7 @@ export default class OmoTab extends View {
   }
 
   thinking(t: Theme, block: Block, id: string) {
-    const open = this.expanded.has(id)
+    const open = this.isOpen(id, this.thinkingExpanded)
     return v_flex()
       .id(id)
       .gap(6)
@@ -2596,7 +3018,12 @@ export default class OmoTab extends View {
 
   tool(t: Theme, tool: Tool, divided: boolean) {
     const id = `tool-${tool.id}`
-    const open = this.expanded.has(id)
+    const body = toolBody(tool.name, tool.args, tool.result, tool.details)
+    const expandable = Boolean(body || tool.images?.length)
+    // A todo list shows its tasks, and a running tool its output as it streams, unless folded.
+    const open =
+      expandable &&
+      this.isOpen(id, this.toolsExpanded || body?.kind === 'todo' || (!tool.done && body?.kind === 'text'))
     const [mark, color] = !tool.done ? ['○', t.working] : tool.error ? ['✕', t.error] : ['✓', t.success]
     return v_flex()
       .id(id)
@@ -2610,7 +3037,7 @@ export default class OmoTab extends View {
           .gap(10)
           .items_center()
           .min_w_0()
-          .when(tool.result, (el) =>
+          .when(expandable, (el) =>
             el
               .cursor_pointer()
               .hover((s) => s.bg(t.hover))
@@ -2619,7 +3046,7 @@ export default class OmoTab extends View {
           .child(div().w(12).flex_none().text_size(sized(12)).text_color(color).child(mark))
           .child(div().flex_none().text_size(sized(12)).font_medium().text_color(t.tool_title).child(tool.name))
           .child(div().flex_1().min_w_0().truncate().text_color(t.muted).text_size(sized(12)).child(summarize(tool)))
-          .when(tool.result, (el) =>
+          .when(expandable, (el) =>
             el.child(
               div()
                 .flex_none()
@@ -2629,23 +3056,56 @@ export default class OmoTab extends View {
             ),
           ),
       )
-      .when(open && tool.result, (el) =>
+      .when(open, (el) =>
         el.child(
-          div()
+          v_flex()
             .id(`${id}-result`)
-            .max_h(260)
+            .max_h(body?.kind === 'text' ? 260 : 420)
             .overflow_y_scroll()
-            .px(12)
-            .py(10)
             .bg(t.canvas)
             .border_t(1)
             .border_color(t.border)
             .text_color(t.tool_output)
             .font_family(font.mono)
-            .text_size(sized(12))
-            .line_height(1.45)
-            .child(plain(`${id}-result-text`, tool.result!.slice(0, 8000))),
+            .when(body, (el) => el.child(this.toolBodyView(t, id, tool, body!)))
+            .children((tool.images ?? []).map((_image, n) => this.toolImage(t, `${tool.id}-${n}`))),
         ),
+      )
+  }
+
+  toolBodyView(t: Theme, id: string, tool: Tool, body: ToolBody) {
+    switch (body.kind) {
+      case 'diff':
+        return diffView(t, sized, body.lines)
+      case 'todo':
+        return todoView(t, sized, body.phases)
+      case 'text':
+        // Streaming output grows at its end, which is what to watch; a finished one reads from the start.
+        return div()
+          .px(12)
+          .py(10)
+          .text_size(sized(12))
+          .line_height(1.45)
+          .child(plain(`${id}-result-text`, tool.done ? body.text.slice(0, 8000) : body.text.slice(-8000)))
+    }
+  }
+
+  toolImage(t: Theme, key: string) {
+    const media = this.media.get(key)
+    // image() has no size of its own, so it's drawn at the picture's, scaled down to fit.
+    const scale = media ? Math.min(1, 480 / media.width, 360 / media.height) : 1
+    return div()
+      .px(12)
+      .py(10)
+      .child(
+        media
+          ? image(media.path)
+              .w(media.width * scale)
+              .h(media.height * scale)
+          : div()
+              .text_size(sized(12))
+              .text_color(t.dim)
+              .child(media === null ? 'Loading image…' : 'Image unavailable'),
       )
   }
 
@@ -3072,10 +3532,20 @@ export default class OmoTab extends View {
       )
   }
 
+  usesEval(): boolean {
+    return this.evalCells.length > 0 || [...this.tools.values()].some((tool) => tool.name === 'eval')
+  }
+
+  liveCells(): string {
+    const live = this.evalCells.filter(isLive).length
+    return live ? ` (${live})` : ''
+  }
+
   status(t: Theme): { text: string; color: `#${string}` } {
     if (this.connection === 'failed') return { text: `Bridge failed: ${this.failure}`, color: t.blocked }
     if (this.connection === 'connecting') return { text: 'Connecting…', color: t.blocked }
     if (this.connection === 'reconnecting') return { text: 'Reconnecting…', color: t.blocked }
+    if (this.flash) return { text: this.flash, color: t.accent }
     if (this.blocking()) return { text: 'Waiting for you', color: t.blocked }
     const activity = this.activity()
     if (activity) return { text: activity, color: t.working }
@@ -3151,6 +3621,11 @@ export default class OmoTab extends View {
         ),
       )
       .child(div().flex_1())
+      .when(this.evalOpen || this.usesEval(), (el) =>
+        el.child(
+          button(t, 'omo-eval-toggle', `Eval cells${this.liveCells()}`, 'small', (_e, cx) => this.toggleEvalCells(cx)),
+        ),
+      )
       .child(
         button(t, 'omo-settings-toggle', 'Settings', 'small', (_e, cx) => {
           if (this.panel.page) this.panel.close()
@@ -3407,6 +3882,10 @@ function textColors(t: Theme, omo: OmoTheme | null): Theme {
     success: pick('success', t.ansi2),
     error: pick('error', t.blocked),
     warning: pick('warning', t.blocked),
+    diff_added: pick('toolDiffAdded', t.ansi2),
+    diff_removed: pick('toolDiffRemoved', t.blocked),
+    diff_context: pick('toolDiffContext', t.dim),
+    custom_label: pick('customMessageLabel', t.accent),
   }
 }
 
@@ -3760,6 +4239,44 @@ export function optionCard(
     )
 }
 
+// A prompt that invoked skills reaches omo with their instructions folded in, each as <skill-instruction name="...">,
+// ahead of what the person wrote, as <user-request>.
+function skillPrompt(text: string): { skills: string[]; text: string } {
+  const request = /<user-request>\n?([\s\S]*?)\n?<\/user-request>\s*$/.exec(text)
+  if (!request || !text.includes('</skill-instruction>')) return { skills: [], text }
+  return { skills: [...text.matchAll(/<skill-instruction name="([^"]+)"/g)].map((m) => m[1]!), text: request[1]! }
+}
+
+function compactionSummary(summary: string, tokensBefore: number): Item {
+  return { kind: 'summary', label: `Compacted from ${formatTokens(tokensBefore)} tokens`, text: summary }
+}
+
+// A row's words, for search.
+function rowText(item: Exclude<Item, { kind: 'assistant' }>): string {
+  switch (item.kind) {
+    case 'tool':
+      return `${item.name} ${summarize(item)}\n${item.result ?? ''}`
+    case 'bash':
+      return `${item.command}\n${item.output}`
+    case 'skill':
+      return item.names.join(' ')
+    case 'summary':
+      return `${item.label}\n${item.text}`
+    default:
+      return item.text
+  }
+}
+
+// A markdown block's words, for search.
+function markdownText(block: MarkdownBlock): string {
+  if (block.type === 'list') return block.items.map((item) => item.text).join('\n')
+  return block.type === 'rule' ? '' : block.text
+}
+
+function safeName(name: string): string {
+  return name.replace(/[^\w.-]/g, '_')
+}
+
 function summarize(tool: Tool): string {
   const a = tool.args
   const questions = a.questions as { question?: string }[] | undefined
@@ -3833,7 +4350,8 @@ const BUILTINS: SlashCommand[] = [
 
 function userItem(content: Content): Message {
   const images = Array.isArray(content) ? content.filter((c) => c.type === 'image').length : 0
-  return images ? { kind: 'user', text: textOf(content), images } : { kind: 'user', text: textOf(content) }
+  const text = skillPrompt(textOf(content)).text
+  return images ? { kind: 'user', text, images } : { kind: 'user', text }
 }
 
 const PICKER_ROWS = 12
