@@ -30,6 +30,7 @@ import {
 import { inlineRuns, wrapRuns } from './inline'
 import type { Run, Widths } from './inline'
 import { markdownBlocks } from './markdown'
+import type { MarkdownBlock } from './markdown'
 import { textOf, THEME_STATUS } from './rpc'
 import type {
   AnswerResponse,
@@ -146,7 +147,7 @@ export default class OmoTab extends View {
   prosePress: { x: number; y: number } | null = null
   proseBlocks = new Map<number, Line[]>()
   // Each transcript row's height in logical px, and the width and scroll offset they were laid out at (rows).
-  rowHeights = new Map<string, number>()
+  rowHeights = new Map<string, { height: number; at: number }>()
   rowsWidth = 0
   rowsOffset = 0
   proseLayouts = new Map<
@@ -154,7 +155,8 @@ export default class OmoTab extends View {
     { text: string; runs: Run[][]; lines: { maxWidth: number; chars: Widths; lines: Line[] } | null }
   >()
   chars: (Widths & { font: string }) | null = null
-  hoveredReply: number | null = null
+  // Each text block's markdown blocks (markdown.ts), kept until its text changes.
+  markdownCache = new Map<string, { text: string; blocks: MarkdownBlock[] }>()
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -367,6 +369,7 @@ export default class OmoTab extends View {
     this.selection = null
     this.proseSelection = null
     this.proseLayouts.clear()
+    this.markdownCache.clear()
     this.proseBlocks.clear()
     this.rowHeights.clear()
     this.clearRunning()
@@ -879,28 +882,39 @@ export default class OmoTab extends View {
     if (!this.items.length) return [this.empty(t)]
     const rows: Element[] = []
     // Only rows within a screen of the view are built; the rest keep their measured height as an empty spacer, so the
-    // scroll position holds. A width change remeasures every row. Offsets are logical px, sizes window px.
+    // scroll position holds. A spacer must match the row exactly or the content shifts and rows at the window's edge
+    // flip between the two, so only a height that held for a while counts: a row's first frames (prose before its
+    // width is known, a resize) aren't its final size. Past a row never measured, positions are unknown, so nothing
+    // after it is left out. A width change remeasures every row. Offsets are logical px, sizes window px.
     const zoom = (settings().zoom as number | undefined) ?? 1
     const offset = this.scroll.offset().y
     const viewport = this.scroll.viewport_size()
+    const now = Date.now()
     if (Math.abs(viewport.width - this.rowsWidth) >= 0.5) this.rowHeights.clear()
     this.rowsWidth = viewport.width
     this.rowsOffset = offset
     let y = 0
+    let positioned = true
     const place = (key: string, build: () => NativeElement | null) => {
-      const height = this.rowHeights.get(key)
-      if (height !== undefined && (y + height < offset - viewport.height || y > offset + 2 * viewport.height)) {
-        rows.push(div().h(height))
-        y += height
+      const measuredRow = this.rowHeights.get(key)
+      const height = measuredRow?.height
+      const settled = measuredRow !== undefined && now - measuredRow.at > ROW_SETTLE_MS
+      const away = height !== undefined && (y + height < offset - viewport.height || y > offset + 2 * viewport.height)
+      if (positioned && settled && away) {
+        rows.push(div().h(height!))
+        y += height!
         return
       }
+      if (height === undefined) positioned = false
       measured.row = rows.length
       measured.local = 0
       for (const block of this.proseBlocks.keys())
         if (Math.floor(block / 1000) === rows.length) this.proseBlocks.delete(block)
       const row = build()
       if (!row) return
-      rows.push(row.id(key).on_size_change((size) => this.rowHeights.set(key, size.height / zoom)))
+      rows.push(
+        row.id(key).on_size_change((size) => this.rowHeights.set(key, { height: size.height / zoom, at: Date.now() })),
+      )
       y += height ?? 0
     }
     let tools: Tool[] = []
@@ -921,6 +935,30 @@ export default class OmoTab extends View {
         return tools.push(item)
       }
       flush()
+      // A reply's blocks are rows of their own, so a long reply is left out by the screenful too.
+      if (item.kind === 'assistant') {
+        let first = true
+        const gap = () => {
+          const pt = first ? (i === 0 ? 24 : 16) : 10
+          first = false
+          return column().pt(pt)
+        }
+        item.blocks.forEach((block, b) => {
+          if (!block?.text.trim()) return
+          if (block.type === 'thinking')
+            return place(`row-${i}-${b}`, () => gap().child(this.thinking(t, block, `think-${i}-${b}`)))
+          const id = `md-${i}-${b}`
+          let parsed = this.markdownCache.get(id)
+          if (parsed?.text !== block.text) {
+            parsed = { text: block.text, blocks: markdownBlocks(block.text) }
+            this.markdownCache.set(id, parsed)
+          }
+          parsed.blocks.forEach((md, k) =>
+            place(`row-${i}-${b}-${k}`, () => gap().child(markdownBlock(t, `${id}-${k}`, md))),
+          )
+        })
+        return
+      }
       place(`row-${i}`, () => {
         const row = this.item(t, item, i)
         return (
@@ -953,7 +991,7 @@ export default class OmoTab extends View {
       .child(div().pt(6).text_color(t.dim).text_size(sized(12)).child('Ask anything to start.'))
   }
 
-  item(t: Theme, item: Exclude<Item, Tool>, i: number): Element | null {
+  item(t: Theme, item: Exclude<Item, Tool | { kind: 'assistant' }>, i: number): Element | null {
     switch (item.kind) {
       case 'user':
         return h_flex()
@@ -967,44 +1005,6 @@ export default class OmoTab extends View {
               .bg(t.raised)
               .child(plain(`user-${i}`, item.text)),
           )
-      case 'assistant': {
-        const blocks = item.blocks.flatMap((block, b) => {
-          if (!block?.text.trim()) return []
-          if (block.type === 'thinking') return [this.thinking(t, block, `think-${i}-${b}`)]
-          return [markdown(t, `md-${i}-${b}`, block.text)]
-        })
-        if (!blocks.length) return null
-        const text = item.blocks.flatMap((block) =>
-          block?.type === 'text' && block.text.trim() ? [block.text.trim()] : [],
-        )
-        return v_flex()
-          .id(`reply-${i}`)
-          .gap(10)
-          .min_w_0()
-          .on_hover((hovered, cx) => {
-            if (hovered) this.hoveredReply = i
-            else if (this.hoveredReply === i) this.hoveredReply = null
-            cx.notify()
-          })
-          .children(blocks)
-          .when(text.length > 0, (el) =>
-            el.child(
-              h_flex()
-                .h(20)
-                .child(
-                  div()
-                    .id(`reply-${i}-copy`)
-                    .when(this.hoveredReply !== i, (el) => el.opacity(0))
-                    .text_size(sized(11.5))
-                    .text_color(t.dim)
-                    .cursor_pointer()
-                    .hover((s) => s.text_color(t.muted))
-                    .on_click((_e, cx) => cx.write_to_clipboard(text.join('\n\n')))
-                    .child('Copy'),
-                ),
-            ),
-          )
-      }
       case 'error':
         return h_flex()
           .gap(8)
@@ -1505,68 +1505,62 @@ function isLight(color: `#${string}`): boolean {
 }
 
 const HEADING_SIZES = [20, 17, 15, 13.5, 13, 13]
+// How long a transcript row's height must hold before a spacer may stand in for it (OmoTab.rows).
+const ROW_SETTLE_MS = 400
 
-// Markdown laid out in omo's markdown colors (markdown.ts, inline.ts). Tables stay selectable TextView text.
-function markdown(t: Theme, id: string, source: string) {
-  return v_flex()
-    .gap(10)
-    .min_w_0()
-    .children(
-      markdownBlocks(source).map((block, k) => {
-        const key = `${id}-${k}`
-        switch (block.type) {
-          case 'paragraph':
-            return prose(t, key, block.text, t.foreground)
-          case 'table':
-            return selectable(key, TextView.markdown(key, block.text))
-          case 'code':
-            return v_flex()
-              .px(12)
-              .py(8)
-              .rounded(8)
-              .bg(t.canvas)
-              .border(1)
-              .border_color(t.md_code_block_border)
-              .child(prose(t, key, block.text, t.md_code_block, { code: true }))
-          case 'heading':
-            return div()
-              .pt(block.level <= 2 ? 6 : 2)
-              .text_size(sized(HEADING_SIZES[block.level - 1]!))
+// A markdown block laid out in omo's markdown colors (markdown.ts, inline.ts). Tables stay selectable TextView text.
+function markdownBlock(t: Theme, key: string, block: MarkdownBlock): NativeElement {
+  switch (block.type) {
+    case 'paragraph':
+      return prose(t, key, block.text, t.foreground)
+    case 'table':
+      return selectable(key, TextView.markdown(key, block.text))
+    case 'code':
+      return v_flex()
+        .px(12)
+        .py(8)
+        .rounded(8)
+        .bg(t.canvas)
+        .border(1)
+        .border_color(t.md_code_block_border)
+        .child(prose(t, key, block.text, t.md_code_block, { code: true }))
+    case 'heading':
+      return div()
+        .pt(block.level <= 2 ? 6 : 2)
+        .text_size(sized(HEADING_SIZES[block.level - 1]!))
+        .child(
+          prose(t, key, block.text, t.md_heading, {
+            bold: true,
+            scale: sized(HEADING_SIZES[block.level - 1]!) / font.size,
+          }),
+        )
+    case 'quote':
+      return div()
+        .pl(12)
+        .border_l(2)
+        .border_color(t.md_quote_border)
+        .child(prose(t, key, block.text, t.md_quote))
+    case 'list':
+      return v_flex()
+        .gap(4)
+        .children(
+          block.items.map((item, n) =>
+            h_flex()
+              .items_start()
+              .gap(8)
+              .pl(item.depth * 18)
+              .child(div().flex_none().min_w(12).text_color(t.md_list_bullet).child(item.marker))
               .child(
-                prose(t, key, block.text, t.md_heading, {
-                  bold: true,
-                  scale: sized(HEADING_SIZES[block.level - 1]!) / font.size,
-                }),
-              )
-          case 'quote':
-            return div()
-              .pl(12)
-              .border_l(2)
-              .border_color(t.md_quote_border)
-              .child(prose(t, key, block.text, t.md_quote))
-          case 'list':
-            return v_flex()
-              .gap(4)
-              .children(
-                block.items.map((item, n) =>
-                  h_flex()
-                    .items_start()
-                    .gap(8)
-                    .pl(item.depth * 18)
-                    .child(div().flex_none().min_w(12).text_color(t.md_list_bullet).child(item.marker))
-                    .child(
-                      div()
-                        .flex_1()
-                        .min_w_0()
-                        .child(prose(t, `${key}-${n}`, item.text, t.foreground)),
-                    ),
-                ),
-              )
-          case 'rule':
-            return div().h(1).my(4).bg(t.md_hr)
-        }
-      }),
-    )
+                div()
+                  .flex_1()
+                  .min_w_0()
+                  .child(prose(t, `${key}-${n}`, item.text, t.foreground)),
+              ),
+          ),
+        )
+    case 'rule':
+      return div().h(1).my(4).bg(t.md_hr)
+  }
 }
 
 // Text laid out in lines this tab wraps itself (inline.ts) at the width its block was given last frame, so each run can
