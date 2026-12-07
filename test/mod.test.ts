@@ -33,7 +33,7 @@ mock.module('herdr', () => ({
 }))
 mock.module('gpui-kit', () => ({ ...outsideHerdr(['div']), View: class {} }))
 mock.module('gpui-base', () =>
-  outsideHerdr(['h_flex', 'ScrollHandle', 'Textarea', 'TextareaState', 'TextView', 'v_flex']),
+  outsideHerdr(['h_flex', 'Input', 'InputState', 'ScrollHandle', 'Textarea', 'TextareaState', 'TextView', 'v_flex']),
 )
 const { default: OmoTab } = await import('../src/mod/main')
 
@@ -320,6 +320,111 @@ describe('extension UI', () => {
       { type: 'extension_event', name: 'job_widget_state', data: { v: 2, sessionId: 's', jobs: [] } },
     )
     expect(tab.jobs.shown(Date.now())).toEqual({ jobs: [job as never], more: 0 })
+  })
+})
+
+describe('settings panel', () => {
+  const github = {
+    id: 'github-copilot',
+    name: 'GitHub Copilot',
+    authType: 'oauth',
+    status: { configured: true, source: 'stored' },
+    loginId: 'login-1',
+  }
+  const providers = (list: object[]) => ({
+    type: 'response',
+    command: 'get_auth_providers',
+    success: true,
+    data: { providers: list },
+  })
+
+  beforeEach(() => tab.panel.show('sign-in'))
+
+  test('follows a browser sign-in from start to end and rereads the providers', () => {
+    sent = []
+    tab.panel.signIn({ ...github, status: { configured: false } } as never, cx)
+    feed(
+      {
+        type: 'device_code',
+        provider: 'github-copilot',
+        userCode: 'ABCD-1234',
+        verificationUri: 'https://example.com',
+      },
+      { type: 'auth_login_url', provider: 'github-copilot', url: 'https://example.com/device' },
+    )
+    expect(tab.panel.login).toEqual({
+      provider: 'github-copilot',
+      code: 'ABCD-1234',
+      url: 'https://example.com/device',
+    })
+
+    feed({ type: 'auth_login_end', provider: 'github-copilot', success: true })
+    expect(tab.panel.login).toBeNull()
+    expect(tab.panel.notice).toBe('Signed in to github-copilot.')
+    expect(sent).toEqual([
+      { type: 'login_start', provider: 'github-copilot' },
+      { type: 'get_auth_providers', id: 'auth-providers' },
+    ])
+    expect(tab.items).toEqual([])
+  })
+
+  test("drops a provider's sign-in prompt once the sign-in ends", () => {
+    tab.panel.signIn({ ...github, status: { configured: false } } as never, cx)
+    feed({ type: 'extension_ui_request', id: 'u1', method: 'input', title: 'GitHub Enterprise URL' })
+    expect(tab.ask).toMatchObject({ id: 'u1' })
+
+    feed({ type: 'auth_login_end', provider: 'github-copilot', success: false, error: 'Login cancelled' })
+    expect(tab.ask).toBeNull()
+    expect(tab.panel.error).toBe('Login cancelled')
+  })
+
+  test('signs out only the sign-in it listed', () => {
+    feed(providers([github]))
+    sent = []
+    tab.panel.signOut(tab.panel.providers[0]!)
+    expect(sent).toEqual([{ type: 'logout', provider: 'github-copilot', expectedLoginId: 'login-1' }])
+
+    feed({ type: 'response', command: 'logout', success: false, error: 'stale', errorCode: 'stale_login' })
+    expect(tab.panel.error).toBe('stale')
+    expect(sent.at(-1)).toEqual({ type: 'get_auth_providers', id: 'auth-providers' })
+    expect(tab.items).toEqual([])
+  })
+
+  test('pins and removes accounts, asking once more before removing', () => {
+    tab.panel.showAccounts('openai')
+    feed({
+      type: 'response',
+      command: 'get_provider_accounts',
+      success: true,
+      data: { accounts: [{ name: 'work', source: 'login', blocked: false, pinned: false }] },
+    })
+    sent = []
+    const work = tab.panel.accounts[0]!
+    tab.panel.pin(work)
+    tab.panel.remove(work)
+    expect(sent).toEqual([{ type: 'account_pin', provider: 'openai', name: 'work' }])
+
+    tab.panel.remove(work)
+    feed({ type: 'auth_accounts_changed', provider: 'openai' })
+    expect(sent.slice(1)).toEqual([
+      { type: 'account_remove', provider: 'openai', name: 'work' },
+      { type: 'get_provider_accounts', id: 'provider-accounts', provider: 'openai' },
+    ])
+  })
+
+  test('saves a trust choice for the folder it read', () => {
+    const trust = {
+      cwd: '/path/to/project',
+      projectTrusted: false,
+      requiresTrust: true,
+      saved: null,
+      locked: false,
+      choices: [{ choice: 'trust', label: 'Trust', trusted: true, path: '/path/to/project' }],
+    }
+    feed({ type: 'response', command: 'get_project_trust', success: true, data: trust })
+    sent = []
+    tab.panel.setTrust('trust')
+    expect(sent).toEqual([{ type: 'set_project_trust', choice: 'trust', expectedCwd: '/path/to/project' }])
   })
 })
 
@@ -688,6 +793,18 @@ describe('submitting', () => {
     typed = message
     tab.submit(cx)
     expect(sent).toEqual(expected as Command[])
+  })
+
+  test.each([
+    ['/login', 'sign-in', { type: 'get_auth_providers', id: 'auth-providers' }],
+    ['/logout', 'sign-in', { type: 'get_auth_providers', id: 'auth-providers' }],
+    ['/trust', 'trust', { type: 'get_project_trust', id: 'project-trust' }],
+  ])('%s opens the settings panel', (message, page, request) => {
+    tab.menuDismissed = true
+    typed = message
+    tab.submit(cx)
+    expect(tab.panel.page).toBe(page as never)
+    expect(sent).toEqual([request as Command])
   })
 
   test('picks the highlighted command instead of sending a half-typed one', () => {

@@ -56,6 +56,21 @@ describe('bridge', () => {
     second.close()
   })
 
+  test('passes an API key to omo without keeping it in the replayed history', async () => {
+    const { port, omo } = await startBridge([])
+    const first = await connect(port)
+    first.send({ type: 'login_api_key', provider: 'openrouter', key: 'test-key' })
+    first.send({ id: 'probe', type: 'get_commands' })
+    await first.next((l) => l.includes('"type":"echo"') && l.includes('"probe"'))
+    expect(readLog(omo.log).some((e) => e.stdin?.type === 'login_api_key')).toBe(true)
+
+    const second = await connect(port)
+    await second.next((l) => l.startsWith('{"id":"probe"'))
+    expect(second.lines.some((l) => l.startsWith('{"type":"login_api_key"'))).toBe(false)
+    first.close()
+    second.close()
+  })
+
   test.each([
     ['the last message is the prompt', [{ role: 'user', content: 'hi' }]],
     ['the last message is a tool result', [{ role: 'toolResult', toolCallId: 't1', content: 'ok' }]],

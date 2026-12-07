@@ -42,7 +42,8 @@ const server = Bun.listen<undefined>({
     data(_socket, data) {
       for (const line of data.toString().split('\n')) {
         if (!line.trim()) continue
-        record(line)
+        // An API key goes to omo only: the history is replayed to every tab that connects.
+        if (!line.startsWith('{"type":"login_api_key"')) record(line)
         omo.stdin.write(`${line}\n`)
       }
       omo.stdin.flush()

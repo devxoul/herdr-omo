@@ -52,6 +52,7 @@ import type {
 } from './rpc'
 import { columnAt, lineRange, ordered, selectedText, sliceRuns, wordAt } from './selection'
 import type { Line, Pos } from './selection'
+import { SettingsPanel } from './settings'
 
 const RECOMMENDED = /\s*\(recommended\)\s*/i
 // Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
@@ -84,7 +85,7 @@ const MODEL_KEYS: Record<string, string> = {
 const FAST_PROVIDER = 'chatgpt-subscription'
 
 // theme() resolves every name to a hex color but is typed as plain strings.
-type Theme = Record<string, `#${string}`>
+export type Theme = Record<string, `#${string}`>
 
 let font = { family: 'Geist', mono: 'JetBrains Mono', size: 14 }
 // The rendering view's selection handler, set per render like `font`, for the TextViews that render builds.
@@ -208,6 +209,7 @@ export default class OmoTab extends View {
   retainedLook = ''
   // Each text block's markdown blocks (markdown.ts), kept until its text changes.
   markdownCache = new Map<string, { text: string; blocks: MarkdownBlock[] }>()
+  panel = new SettingsPanel((command) => this.send(command))
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -232,6 +234,7 @@ export default class OmoTab extends View {
         cx.notify()
       })
     if (checking()) return
+    this.panel.init()
     // Opened by homo in place of a shell: the shell's pane goes the moment this view exists, in-process, so the two
     // never show side by side. A parked shell has no pane, so a reloaded copy leaves it be.
     if (this.shell && panes().some((p) => p.terminal === this.shell)) run('terminal.park', { terminal: this.shell })
@@ -553,6 +556,10 @@ export default class OmoTab extends View {
   }
 
   handle(msg: Event) {
+    if (this.panel.handle(msg)) {
+      if (msg.type === 'auth_login_end' && this.ask && this.panel.loginAsks.has(this.ask.id)) this.ask = null
+      return
+    }
     switch (msg.type) {
       case 'message_start': {
         const m = msg.message
@@ -891,6 +898,13 @@ export default class OmoTab extends View {
         if (args) this.send({ type: 'set_thinking_level', level: args, scope: 'turn' })
         else this.openPicker('thinking')
         return true
+      case 'login':
+      case 'logout':
+        this.panel.show('sign-in')
+        return true
+      case 'trust':
+        this.panel.show('trust')
+        return true
       default:
         return false
     }
@@ -1111,6 +1125,7 @@ export default class OmoTab extends View {
             .when(this.ask, (el) => el.child(this.question(t, this.ask!)))
             .children(widgets(false))
             .when(jobs, (el) => el.child(jobArea(t, jobs!, sized)))
+            .when(this.panel.page, (el) => el.child(this.panel.render(t)))
             .child(this.composer(t))
             .children(widgets(true))
             .child(this.footer(t))
@@ -1680,6 +1695,13 @@ export default class OmoTab extends View {
         ),
       )
       .child(div().flex_1())
+      .child(
+        button(t, 'omo-settings-toggle', 'Settings', 'small', (_e, cx) => {
+          if (this.panel.page) this.panel.close()
+          else this.panel.show('sign-in')
+          cx.notify()
+        }),
+      )
       .when(this.shell, (el) =>
         el.child(button(t, 'omo-to-shell', 'Back to shell', 'small', (_e, cx) => this.leave('shell', cx))),
       )
@@ -1833,7 +1855,7 @@ function faced(el: NativeElement, face: Face): NativeElement {
     .when(face === 'italic' || face === 'boldItalic', (el) => el.italic())
 }
 
-function sized(px: number): number {
+export function sized(px: number): number {
   return (px * font.size) / 13
 }
 
@@ -2169,7 +2191,7 @@ function tint(color: `#${string}`, alpha = '1f'): `#${string}` {
   return `${color.slice(0, 7)}${alpha}` as `#${string}`
 }
 
-function button(
+export function button(
   t: Theme,
   id: string,
   label: string,
@@ -2198,7 +2220,7 @@ function button(
 }
 
 // Once something is picked, the other cards dim so the pick stands out.
-function optionCard(
+export function optionCard(
   t: Theme,
   id: string,
   index: number,
@@ -2310,6 +2332,9 @@ const BUILTINS: SlashCommand[] = [
   { name: 'reload', description: 'Reload extensions, skills and prompts', source: 'extension', syntax: 'slash' },
   { name: 'model', description: 'Switch the model', source: 'extension', syntax: 'slash' },
   { name: 'thinking', description: 'Set the thinking level', source: 'extension', syntax: 'slash' },
+  { name: 'login', description: 'Sign in to a provider', source: 'extension', syntax: 'slash' },
+  { name: 'logout', description: 'Sign out of a provider', source: 'extension', syntax: 'slash' },
+  { name: 'trust', description: 'Trust or distrust this project folder', source: 'extension', syntax: 'slash' },
 ]
 
 function invocation(command: SlashCommand): string {

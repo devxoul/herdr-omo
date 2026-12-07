@@ -172,6 +172,84 @@ export type Event =
   // Sent only because the bridge advertises `extension_events`; the tab reads `job_widget_state` (jobs.ts).
   | { type: 'extension_event'; name: string; data?: unknown }
   | UiRequest
+  | AuthEvent
+
+// Sign-in, accounts and project trust (senpi docs/rpc.md "OAuth login", "Account display names",
+// "Workspace trust and project settings").
+export type AuthEvent =
+  | { type: 'auth_login_url'; provider: string; url: string }
+  | { type: 'device_code'; provider: string; userCode: string; verificationUri: string }
+  | { type: 'auth_login_progress'; provider: string; text: string }
+  | { type: 'auth_login_end'; provider: string; success: boolean; error?: string; replaced?: 'api_key' | 'oauth' }
+  | { type: 'auth_accounts_changed'; provider: string }
+  | {
+      type: 'response'
+      command: 'get_auth_providers'
+      success: true
+      data: { providers: AuthProvider[]; storeError?: { kind: string; reason: string }; storeBusy?: true }
+    }
+  | { type: 'response'; command: 'get_provider_accounts'; success: true; data: { accounts: ProviderAccount[] } }
+  | { type: 'response'; command: 'get_project_trust' | 'set_project_trust'; success: true; data: ProjectTrust }
+  | {
+      type: 'response'
+      command: 'logout'
+      success: true
+      data?: { notices?: string[]; status?: 'revoked' | 'remote_revocation_unconfirmed' }
+    }
+  | {
+      type: 'response'
+      command: 'account_remove'
+      success: true
+      data?: { next?: { name: string } | null; notice?: string }
+    }
+  | { type: 'response'; command: 'login_api_key'; success: true; data?: { replaced?: 'oauth' } }
+  | {
+      type: 'response'
+      command: 'login_start' | 'login_cancel' | 'account_pin'
+      success: true
+    }
+  | { type: 'response'; command: AuthCommand['type']; success: false; error?: string; errorCode?: string }
+
+export interface AuthProvider {
+  id: string
+  name: string
+  authType: 'oauth' | 'api_key'
+  status: { configured: boolean; source?: string; label?: string }
+  keyHint?: string
+  loginId?: string
+}
+
+export interface ProviderAccount {
+  name: string
+  displayName?: string
+  source: 'login' | 'import' | 'env'
+  blocked: boolean
+  blockedReason?: 'auth_error' | 'rate_limit' | 'disabled'
+  pinned: boolean
+  signedOut?: boolean
+  email?: string
+  active?: boolean
+  paused?: true
+}
+
+export interface ProjectTrust {
+  cwd: string
+  projectTrusted: boolean
+  requiresTrust: boolean
+  saved: { path: string; trusted: boolean } | null
+  locked: boolean
+  choices: { choice: string; label: string; trusted: boolean; path: string }[]
+}
+
+export type AuthCommand =
+  | { type: 'get_auth_providers' | 'get_project_trust'; id: string }
+  | { type: 'get_provider_accounts'; id: string; provider: string }
+  | { type: 'login_start' | 'login_cancel'; provider: string }
+  | { type: 'login_api_key'; provider: string; key: string }
+  | { type: 'logout'; provider: string; expectedLoginId?: string }
+  | { type: 'account_pin'; provider: string; name: string | null }
+  | { type: 'account_remove'; provider: string; name: string }
+  | { type: 'set_project_trust'; choice: string; expectedCwd: string }
 
 // omo's list of what a prompt can invoke: extension commands (`/goal`) and skills (`$skill:name`).
 export interface SlashCommand {
@@ -220,6 +298,7 @@ export type Command =
   | { type: 'compact'; customInstructions?: string }
   | { type: 'set_session_name'; name: string }
   | ({ type: 'extension_ui_response'; id: string } & AnswerResponse)
+  | AuthCommand
 
 export function textOf(content: Content): string {
   if (typeof content === 'string') return content
