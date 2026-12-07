@@ -11,8 +11,11 @@ export interface QuestionSpec {
   multiSelect: boolean
 }
 
+// A select with toolCallId is a permission prompt for that call. A question with waitForAnswer false is answered
+// later: its tool call ends at once and the answer reaches the model as a user message. The host owns a question's
+// deadline and moves it with every draft (question_updated).
 export type UiRequest = { type: 'extension_ui_request'; id: string; toolCallId?: string } & (
-  | { method: 'question'; questions: QuestionSpec[] }
+  | { method: 'question'; questions: QuestionSpec[]; waitForAnswer: boolean; deadlineAtMs: number }
   | { method: 'select'; title: string; options: string[] }
   | { method: 'confirm'; title: string; message: string }
   | { method: 'input'; title: string; placeholder?: string }
@@ -28,11 +31,21 @@ export type UiRequest = { type: 'extension_ui_request'; id: string; toolCallId?:
     }
   | { method: 'setSubagentCost'; costUsd?: number }
   | { method: 'set_editor_text'; text: string }
-  | { method: 'editor' | 'custom_unsupported' }
+  | { method: 'editor'; title: string; prefill?: string }
+  | { method: 'custom_unsupported' }
 )
 
 // A choice a widget offers; picking it sends `command` as a prompt, as if typed.
 export type WidgetAction = { label: string; command: string }
+
+export type QuestionAnswers = Record<string, { selected: string[]; text?: string }>
+export type QuestionOutcome =
+  | 'answered'
+  | 'comment-submitted'
+  | 'timed_out'
+  | 'cancelled'
+  | 'orphaned-after-restart'
+  | 'unavailable'
 
 // The status herdr-omo's extension sets in the tab's omo: the colors of omo's TUI theme, as JSON `OmoTheme`.
 export const THEME_STATUS = 'herdr-omo.theme'
@@ -40,7 +53,8 @@ export const THEME_STATUS = 'herdr-omo.theme'
 export type Palette = Record<string, string | number>
 export type OmoTheme = { light?: Palette; dark?: Palette }
 
-export type Ask = Extract<UiRequest, { method: 'question' | 'select' | 'confirm' | 'input' }>
+export type Ask = Extract<UiRequest, { method: 'question' | 'select' | 'confirm' | 'input' | 'editor' }>
+export type QuestionAsk = Extract<Ask, { method: 'question' }>
 
 // A steer or follow-up omo holds until the running turn can take it, in the order it was sent.
 export interface QueuedInput {
@@ -124,6 +138,16 @@ export type Event =
   | { type: 'agent_start' | 'agent_end' }
   | { type: 'session_info_changed'; name?: string }
   | { type: 'extension_ui_response'; id: string; uiRequestId?: string }
+  | { type: 'extension_ui_progress'; id: string; answers?: QuestionAnswers; comment?: string }
+  | { type: 'question_updated'; id: string; deadlineAtMs: number }
+  | {
+      type: 'question_resolved'
+      id: string
+      outcome: QuestionOutcome
+      resolvedBy?: 'local_ui' | 'rpc_connection' | 'control_endpoint'
+      answers: QuestionAnswers
+      comment?: string
+    }
   | { type: 'response'; command: 'get_messages'; success: true; data: { messages: StoredMessage[] } }
   | { type: 'response'; command: 'get_commands'; success: true; data: { commands: SlashCommand[] } }
   | { type: 'response'; id?: string; command: 'get_session_stats'; success: true; data: SessionStats }
@@ -172,6 +196,7 @@ export type Event =
         | 'set_follow_up_mode'
         | 'abort'
         | 'extension_ui_response'
+        | 'extension_ui_progress'
         | 'resume_session'
         | 'new_session'
         | 'compact'
@@ -329,7 +354,7 @@ export type AnswerResponse =
   | { value: string }
   | { confirmed: boolean }
   | { cancelled: true }
-  | { answers: Record<string, { selected: string[] }> }
+  | { answers: QuestionAnswers; comment?: string }
 
 export type Command =
   | { type: 'prompt' | 'steer' | 'follow_up'; message: string }
@@ -361,6 +386,7 @@ export type Command =
   | { type: 'set_session_name'; name: string }
   | ({ type: 'extension_ui_response'; id: string } & AnswerResponse)
   | AuthCommand
+  | { type: 'extension_ui_progress'; id: string; answers: QuestionAnswers; comment: string }
 
 export function textOf(content: Content): string {
   if (typeof content === 'string') return content

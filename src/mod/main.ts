@@ -36,6 +36,8 @@ import type { JobState } from './jobs'
 import { markdownBlocks } from './markdown'
 import type { MarkdownBlock } from './markdown'
 import { findModel, matchLevels, matchModels, pickerOf } from './models'
+import { askLabel, countdown, draftAnswers, draftFrom, permissionParts, resolvedNotice } from './questions'
+import type { Draft } from './questions'
 import { queuePanel } from './queue'
 import { textOf, THEME_STATUS } from './rpc'
 import type {
@@ -47,6 +49,7 @@ import type {
   Event,
   Model,
   OmoTheme,
+  QuestionAsk,
   QueuedInput,
   QueueMode,
   SessionStats,
@@ -138,8 +141,19 @@ export default class OmoTab extends View {
   items: Item[] = []
   tools = new Map<string, Tool>()
   assistant: Extract<Item, { kind: 'assistant' }> | null = null
-  ask: Ask | null = null
-  picked: Record<string, string[]> = {}
+  // Pending dialogs and questions, oldest first. The card shows one at a time: shownAsk, else the oldest.
+  asks: Ask[] = []
+  shownAsk: string | null = null
+  // Every question asked, so a question_resolved still names its headers once the card is gone.
+  questions = new Map<string, QuestionAsk>()
+  // Answer-later questions stay folded above the composer until opened, like the TUI's async widget.
+  opened = new Set<string>()
+  drafts = new Map<string, Draft>()
+  // Drafts edited since they last went to omo: request id -> when (flushProgress).
+  draftEdits = new Map<string, number>()
+  // The cards' text boxes by `<request id>/<question id>`, `<request id>/comment` or `<request id>/editor`.
+  fields = new Map<string, TextareaState>()
+  countdownShown = ''
   busy = false
   model: string | null = null
   provider: string | null = null
@@ -277,6 +291,8 @@ export default class OmoTab extends View {
     focusIfShown()
     cx.timer.after(600, focusIfShown)
     cx.timer.every(200, (cx) => {
+      this.flushProgress()
+      this.tickCountdown(cx)
       if (this.statsStale && this.socket) {
         this.statsStale = false
         this.send({ type: 'get_session_stats', id: 'usage' })
@@ -298,6 +314,10 @@ export default class OmoTab extends View {
         cx.notify()
       }
     })
+  }
+
+  get ask(): Ask | null {
+    return this.asks.find((a) => a.id === this.shownAsk) ?? this.asks[0] ?? null
   }
 
   command(command: string) {
@@ -528,7 +548,8 @@ export default class OmoTab extends View {
     this.items = []
     this.tools = new Map()
     this.assistant = null
-    this.ask = null
+    for (const ask of this.asks) this.settle(ask.id)
+    this.questions.clear()
     this.busy = false
     this.sessionName = null
     this.extensionTitle = null
@@ -591,13 +612,15 @@ export default class OmoTab extends View {
         } catch {}
       }
       pending = bytes.slice(start)
+      this.syncFields()
       cx.notify()
     }
   }
 
   handle(msg: Event) {
     if (this.panel.handle(msg)) {
-      if (msg.type === 'auth_login_end' && this.ask && this.panel.loginAsks.has(this.ask.id)) this.ask = null
+      if (msg.type === 'auth_login_end')
+        for (const ask of this.asks) if (this.panel.loginAsks.has(ask.id)) this.settle(ask.id)
       return
     }
     switch (msg.type) {
@@ -642,7 +665,9 @@ export default class OmoTab extends View {
       }
       case 'tool_execution_end':
         this.finishTool(msg.toolCallId, msg.isError, msg.result?.content)
-        if (this.ask?.toolCallId === msg.toolCallId) this.ask = null
+        // An answer-later question's call ends as soon as it is asked; questions close on question_resolved.
+        for (const ask of this.asks)
+          if (ask.method !== 'question' && ask.toolCallId === msg.toolCallId) this.settle(ask.id)
         if (msg.parentToolCallId) break
         if (this.runningTools.delete(msg.toolCallId)) this.toolTitle = this.runningTools.values().next().value ?? null
         break
@@ -704,10 +729,16 @@ export default class OmoTab extends View {
           msg.method === 'question' ||
           msg.method === 'select' ||
           msg.method === 'confirm' ||
-          msg.method === 'input'
+          msg.method === 'input' ||
+          msg.method === 'editor'
         ) {
-          this.ask = msg
-          this.picked = {}
+          this.asks.push(msg)
+          if (msg.method === 'question') {
+            this.questions.set(msg.id, msg)
+            this.drafts.set(msg.id, draftFrom())
+          }
+          // A request that holds the turn comes to the front; an answer-later one queues behind what shows.
+          if (msg.method !== 'question' || msg.waitForAnswer) this.shownAsk = msg.id
         } else if (msg.method === 'notify') {
           const kind = msg.notifyType === 'error' ? 'error' : msg.notifyType === 'warning' ? 'warning' : 'notice'
           this.items.push({ kind, text: msg.message })
@@ -737,8 +768,28 @@ export default class OmoTab extends View {
         break
       // The bridge replays what this tab sent too, so an answered question stays answered after a reload.
       case 'extension_ui_response':
-        if (this.ask?.id === (msg.uiRequestId ?? msg.id)) this.ask = null
+        this.settle(msg.uiRequestId ?? msg.id)
         break
+      // Drafts this tab sent, replayed by the bridge, so a reload keeps what was picked and typed.
+      case 'extension_ui_progress':
+        if (this.drafts.has(msg.id)) this.drafts.set(msg.id, draftFrom(msg.answers, msg.comment))
+        break
+      case 'question_updated': {
+        const ask = this.asks.find((a) => a.id === msg.id)
+        if (ask?.method === 'question') ask.deadlineAtMs = msg.deadlineAtMs
+        break
+      }
+      // Answered here or elsewhere (the TUI, another client), timed out or cancelled: the card goes, a line stays.
+      case 'question_resolved': {
+        this.settle(msg.id)
+        const ask = this.questions.get(msg.id)
+        if (ask)
+          this.items.push({
+            kind: 'notice',
+            text: resolvedNotice(ask, msg.outcome, msg.answers, msg.comment, msg.resolvedBy),
+          })
+        break
+      }
       case 'commands_changed':
         this.commands = msg.commands
         break
@@ -798,7 +849,8 @@ export default class OmoTab extends View {
           if (!msg.success && !this.manualCompactionEnded)
             this.items.push({ kind: 'error', text: msg.error ?? 'compact failed' })
           this.manualCompactionEnded = false
-        } else if (!msg.success)
+          // A draft for a question that closed meanwhile is refused; its question_resolved already cleared the card.
+        } else if (!msg.success && msg.command !== 'extension_ui_progress')
           this.items.push({ kind: 'error', text: explainFailure(msg.error ?? `${msg.command} failed`) })
         break
     }
@@ -931,6 +983,11 @@ export default class OmoTab extends View {
   // Enter steers a busy omo; Alt+Enter (followUp) queues the message until omo has finished. Idle, both prompt.
   submit(cx: Context, followUp = false) {
     const message = this.input.value().trim()
+    // Enter on an empty composer opens a folded question, as in the TUI.
+    if (!message && this.ask && this.folded(this.ask)) {
+      this.opened.add(this.ask.id)
+      return cx.notify()
+    }
     if (!message || !this.socket) return
     const option = this.pickerRows()[this.menuAt]
     if (option) return option.pick(cx)
@@ -953,19 +1010,19 @@ export default class OmoTab extends View {
       this.input.set_value(draft)
       this.editing = null
     } else if (this.ask?.method === 'input') this.answer({ value: message }, cx)
-    else this.prompt(message, followUp)
+    else this.prompt(message, cx, followUp)
     cx.notify()
   }
 
   // What the person sends: typed, or a choice a widget offers.
-  prompt(message: string, followUp = false) {
-    if (!this.runBuiltin(message))
+  prompt(message: string, cx: Context, followUp = false) {
+    if (!this.runBuiltin(message, cx))
       this.send({ type: this.busy ? (followUp ? 'follow_up' : 'steer') : 'prompt', message })
   }
 
   pickWidgetAction(command: string, cx: Context) {
     this.pinned = true
-    this.prompt(command)
+    this.prompt(command, cx)
     cx.notify()
   }
 
@@ -1049,7 +1106,7 @@ export default class OmoTab extends View {
 
   // omo's own TUI commands aren't in get_commands; these have an RPC call of their own. Everything else that starts
   // with / or $ goes to omo as a prompt, which runs extension commands and skills.
-  runBuiltin(message: string): boolean {
+  runBuiltin(message: string, cx: Context): boolean {
     const [, name, rest] = /^\/(\S+)\s*([\s\S]*)$/.exec(message) ?? []
     const args = rest?.trim() ?? ''
     switch (name) {
@@ -1106,6 +1163,17 @@ export default class OmoTab extends View {
           kind: 'notice',
           text: `${label} messages are now delivered ${mode === 'all' ? 'all at once' : 'one at a time'}.`,
         })
+        return true
+      }
+      // The TUI's /answer: list what is pending, open the n-th, or dismiss the shown one.
+      case 'answer': {
+        const picked = /^\d+$/.test(args) ? this.asks[Number(args) - 1] : undefined
+        if (!this.asks.length) this.items.push({ kind: 'notice', text: 'No pending questions.' })
+        else if (args === 'skip') this.answer({ cancelled: true }, cx)
+        else if (picked) {
+          this.shownAsk = picked.id
+          this.opened.add(picked.id)
+        } else this.items.push({ kind: 'notice', text: this.asks.map((a, i) => `${i + 1}. ${askLabel(a)}`).join('\n') })
         return true
       }
       default:
@@ -1223,9 +1291,132 @@ export default class OmoTab extends View {
   }
 
   answer(response: AnswerResponse, cx: Context) {
-    if (!this.ask) return
-    this.send({ type: 'extension_ui_response', id: this.ask.id, ...response })
-    this.ask = null
+    const ask = this.ask
+    if (!ask) return
+    this.send({ type: 'extension_ui_response', id: ask.id, ...response })
+    this.settle(ask.id)
+    cx.notify()
+  }
+
+  // Partial answers are fine: omo tells the model which questions went unanswered. A comment alone answers too.
+  submitQuestion(ask: QuestionAsk, cx: Context) {
+    const draft = this.drafts.get(ask.id)
+    if (!draft || this.ask !== ask) return
+    const answers = draftAnswers(draft)
+    const comment = draft.comment.trim()
+    if (!Object.keys(answers).length && !comment) return
+    this.answer(comment ? { answers, comment } : { answers }, cx)
+  }
+
+  settle(id: string) {
+    this.asks = this.asks.filter((a) => a.id !== id)
+    this.opened.delete(id)
+    this.drafts.delete(id)
+    this.draftEdits.delete(id)
+    for (const [key, field] of this.fields)
+      if (key.startsWith(`${id}/`)) {
+        field.release()
+        this.fields.delete(key)
+      }
+  }
+
+  // A request that holds the turn: anything but an answer-later question.
+  blocking(): boolean {
+    return this.asks.some((a) => a.method !== 'question' || a.waitForAnswer)
+  }
+
+  folded(ask: Ask): boolean {
+    return ask.method === 'question' && !ask.waitForAnswer && !this.opened.has(ask.id)
+  }
+
+  cycleAsk(step: number) {
+    const at = this.asks.indexOf(this.ask!)
+    this.shownAsk = this.asks[(at + step + this.asks.length) % this.asks.length]!.id
+  }
+
+  // Drafts go to omo once typing pauses: each restarts the question's idle deadline (question_updated), and the
+  // bridge replays them after a reload.
+  flushProgress() {
+    const now = Date.now()
+    for (const [id, edited] of this.draftEdits) {
+      const draft = this.drafts.get(id)
+      if (now - edited < 500 || !draft) continue
+      this.draftEdits.delete(id)
+      this.send({ type: 'extension_ui_progress', id, answers: draftAnswers(draft), comment: draft.comment })
+    }
+  }
+
+  // Redraws as the shown question's countdown ticks over.
+  tickCountdown(cx: Context) {
+    const ask = this.ask
+    const shown = ask?.method === 'question' ? countdown(ask.deadlineAtMs - Date.now()) : ''
+    if (shown === this.countdownShown) return
+    this.countdownShown = shown
+    cx.notify()
+  }
+
+  // The cards' text boxes, made outside render as GPUI state has to be: a typed answer per question and a comment
+  // for each question request, and the editor's text.
+  syncFields() {
+    for (const ask of this.asks) {
+      if (ask.method === 'editor') {
+        const editor = this.field(`${ask.id}/editor`, ask.prefill ?? '', '', () => {})
+        editor?.set_auto_grow(4, 14)
+        // Enter starts a new line here; cmd-enter sends.
+        editor?.on('submit', (e, cx) => {
+          if (e.secondary) this.answer({ value: editor.value() }, cx)
+          else if (!e.shift) editor.replace('\n')
+        })
+      }
+      if (ask.method !== 'question') continue
+      const draft = () => this.drafts.get(ask.id)
+      const edited = () => this.draftEdits.set(ask.id, Date.now())
+      for (const q of ask.questions)
+        this.field(`${ask.id}/${q.id}`, draft()?.text[q.id] ?? '', 'Or type your own answer…', (value) => {
+          draft()!.text[q.id] = value
+          edited()
+        })?.on('submit', (e, cx) => {
+          if (!e.shift) this.submitQuestion(ask, cx)
+        })
+      this.field(`${ask.id}/comment`, draft()?.comment ?? '', 'Add a comment (optional)…', (value) => {
+        draft()!.comment = value
+        edited()
+      })?.on('submit', (e, cx) => {
+        if (!e.shift) this.submitQuestion(ask, cx)
+      })
+    }
+  }
+
+  field(key: string, value: string, placeholder: string, changed: (value: string) => void) {
+    if (this.fields.has(key)) return null
+    const state = TextareaState.new({ placeholder, value })
+    state.set_auto_grow(1, 6)
+    state.on('change', (_e, cx) => {
+      changed(state.value())
+      cx.notify()
+    })
+    this.fields.set(key, state)
+    return state
+  }
+
+  // A pending question wins alt-up over restoring the queue, as in the TUI.
+  openAsk(cx: Context) {
+    this.opened.add(this.ask!.id)
+    cx.notify()
+  }
+
+  // The TUI's question keys: alt-down shows the next pending request from an empty composer, alt-up or alt-a opens
+  // the shown one, and escape folds an opened answer-later question again.
+  askKey(e: KeyEvent, cx: Context) {
+    const ask = this.ask
+    if (!ask || this.editing || this.picker || this.menuRows().length) return
+    const alt = e.modifiers.alt && !e.modifiers.platform && !e.modifiers.control
+    if (alt && e.key === 'down' && !this.input.value().trim()) this.cycleAsk(1)
+    else if (alt && (e.key === 'up' || e.key === 'a')) this.opened.add(ask.id)
+    else if (e.key === 'escape' && ask.method === 'question' && !ask.waitForAnswer && this.opened.has(ask.id))
+      this.opened.delete(ask.id)
+    else return
+    cx.stop_propagation()
     cx.notify()
   }
 
@@ -1527,7 +1718,7 @@ export default class OmoTab extends View {
       })
     })
     flush()
-    if ((this.busy || this.compacting) && !this.ask && !this.streamingText())
+    if ((this.busy || this.compacting) && !this.blocking() && !this.streamingText())
       rows.push(
         column()
           .pt(14)
@@ -1697,6 +1888,7 @@ export default class OmoTab extends View {
   }
 
   question(t: Theme, ask: Ask) {
+    const aside = this.askAside(t, ask)
     switch (ask.method) {
       case 'confirm':
         return askPanel(
@@ -1709,8 +1901,10 @@ export default class OmoTab extends View {
             button(t, 'omo-yes', 'Yes', 'primary', (_e, cx) => this.answer({ confirmed: true }, cx)),
             button(t, 'omo-no', 'No', 'plain', (_e, cx) => this.answer({ confirmed: false }, cx)),
           ],
+          { aside },
         )
       case 'select':
+        if (ask.toolCallId) return this.permission(t, ask, aside)
         return askPanel(
           t,
           [
@@ -1726,6 +1920,7 @@ export default class OmoTab extends View {
               ),
           ],
           [button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx))],
+          { aside },
         )
       case 'input':
         return askPanel(
@@ -1735,59 +1930,26 @@ export default class OmoTab extends View {
             div().text_color(t.muted).child('Type the answer below and press Enter.'),
           ],
           [button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx))],
+          { aside },
         )
-      case 'question': {
-        const complete = ask.questions.every((q) => this.picked[q.id]?.length)
+      case 'editor': {
+        const editor = this.fields.get(`${ask.id}/editor`)
         return askPanel(
           t,
-          ask.questions.map((q, qi) => {
-            const current = this.picked[q.id] ?? []
-            return v_flex()
-              .gap(8)
-              .child(
-                div()
-                  .text_size(sized(11))
-                  .font_semibold()
-                  .text_color(t.dim)
-                  .child(q.multiSelect ? `${q.header.toUpperCase()} · PICK ANY` : q.header.toUpperCase()),
-              )
-              .child(div().child(plain(`omo-q-${qi}-text`, q.question)))
-              .child(
-                v_flex()
-                  .gap(6)
-                  .children(
-                    q.options.map((option, o) => {
-                      const picked = current.includes(option.label)
-                      return optionCard(
-                        t,
-                        `omo-q-${qi}-${o}`,
-                        o,
-                        option.label,
-                        option.description,
-                        picked,
-                        current.length > 0,
-                      ).on_click((_e, cx) => {
-                        if (!q.multiSelect) this.picked[q.id] = [option.label]
-                        else if (picked) this.picked[q.id] = current.filter((l) => l !== option.label)
-                        else this.picked[q.id] = [...current, option.label]
-                        cx.notify()
-                      })
-                    }),
-                  ),
-              )
-          }),
+          [div().font_semibold().child(plain('omo-ask-title', ask.title)), ...(editor ? [fieldBox(t, editor)] : [])],
           [
-            button(t, 'omo-answer', 'Submit', complete ? 'primary' : 'disabled', (_e, cx) => {
-              if (!complete) return
-              const answers = Object.fromEntries(
-                Object.entries(this.picked).map(([id, selected]) => [id, { selected }]),
-              )
-              this.answer({ answers }, cx)
-            }),
-            button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx)),
+            button(t, 'omo-editor-submit', 'Submit', 'primary', (_e, cx) =>
+              this.answer({ value: editor?.value() ?? ask.prefill ?? '' }, cx),
+            ),
+            button(t, 'omo-dismiss', 'Cancel', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx)),
+            div().flex_1(),
+            div().text_size(sized(11)).text_color(t.dim).child('⌘⏎ submit'),
           ],
+          { aside },
         )
       }
+      case 'question':
+        return this.folded(ask) ? this.foldedQuestion(t, ask, aside) : this.questionCard(t, ask, aside)
     }
   }
 
@@ -1805,6 +1967,189 @@ export default class OmoTab extends View {
     }
   }
 
+  // The shown request's countdown, and `+N more` to cycle through the rest.
+  askAside(t: Theme, ask: Ask) {
+    const more = this.asks.length - 1
+    return h_flex()
+      .flex_none()
+      .gap(10)
+      .items_center()
+      .text_size(sized(11))
+      .text_color(t.dim)
+      .when(ask.method === 'question', (el) =>
+        el.child(div().child(`${countdown((ask as QuestionAsk).deadlineAtMs - Date.now())} left`)),
+      )
+      .when(more > 0, (el) =>
+        el.child(
+          div()
+            .id('omo-ask-more')
+            .cursor_pointer()
+            .text_color(t.accent_text)
+            .hover((s) => s.opacity(0.8))
+            .child(`+${more} more`)
+            .on_click((_e, cx) => {
+              this.cycleAsk(1)
+              cx.stop_propagation()
+              cx.notify()
+            }),
+        ),
+      )
+  }
+
+  // A permission prompt for a tool call: what is asked for, by which call, and its choices as buttons.
+  permission(t: Theme, ask: Extract<Ask, { method: 'select' }>, aside: Element) {
+    const { permission, details } = permissionParts(ask.title)
+    const tool = this.tools.get(ask.toolCallId!)
+    return askPanel(
+      t,
+      [
+        h_flex()
+          .gap(10)
+          .items_center()
+          .min_w_0()
+          .child(div().flex_none().font_semibold().child(permission))
+          .when(tool, (el) =>
+            el.child(
+              div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(sized(12))
+                .text_color(t.muted)
+                .child(`${tool!.name} · ${summarize(tool!)}`),
+            ),
+          ),
+        ...(details
+          ? [
+              div()
+                .px(10)
+                .py(8)
+                .rounded(8)
+                .bg(t.canvas)
+                .text_size(sized(12))
+                .text_color(t.muted)
+                .child(plain('omo-permission-details', details)),
+            ]
+          : []),
+      ],
+      ask.options.map((option, o) =>
+        button(t, `omo-permission-${o}`, option, o === 0 ? 'primary' : 'plain', (_e, cx) =>
+          this.answer({ value: option }, cx),
+        ),
+      ),
+      { label: 'PERMISSION REQUIRED', border: t.blocked, aside },
+    )
+  }
+
+  foldedQuestion(t: Theme, ask: QuestionAsk, aside: Element) {
+    const first = ask.questions[0]
+    const others = ask.questions.length - 1
+    return h_flex()
+      .id('omo-question')
+      .gap(10)
+      .items_center()
+      .min_w_0()
+      .px(14)
+      .py(10)
+      .rounded(12)
+      .bg(t.surface)
+      .border(1)
+      .border_color(t.border)
+      .cursor_pointer()
+      .hover((s) => s.border_color(t.accent))
+      .on_click((_e, cx) => {
+        this.opened.add(ask.id)
+        cx.notify()
+      })
+      .child(div().flex_none().text_size(sized(11)).font_semibold().text_color(t.accent_text).child('ANSWER LATER'))
+      .child(
+        div()
+          .flex_none()
+          .font_medium()
+          .child(first?.header ?? ''),
+      )
+      .child(
+        div()
+          .flex_1()
+          .min_w_0()
+          .truncate()
+          .text_color(t.muted)
+          .child(`${first?.question ?? ''}${others > 0 ? ` (+${others} more)` : ''}`),
+      )
+      .child(aside)
+      .child(div().flex_none().text_size(sized(11)).text_color(t.dim).child('⌥↑ open'))
+  }
+
+  questionCard(t: Theme, ask: QuestionAsk, aside: Element) {
+    const draft = this.drafts.get(ask.id) ?? draftFrom()
+    const answered = Object.keys(draftAnswers(draft)).length
+    const ready = answered > 0 || draft.comment.trim().length > 0
+    const comment = this.fields.get(`${ask.id}/comment`)
+    return askPanel(
+      t,
+      [
+        ...ask.questions.map((q, qi) => {
+          const current = draft.picked[q.id] ?? []
+          const own = this.fields.get(`${ask.id}/${q.id}`)
+          return v_flex()
+            .gap(8)
+            .child(
+              div()
+                .text_size(sized(11))
+                .font_semibold()
+                .text_color(t.dim)
+                .child(q.multiSelect ? `${q.header.toUpperCase()} · PICK ANY` : q.header.toUpperCase()),
+            )
+            .child(div().child(plain(`omo-q-${qi}-text`, q.question)))
+            .child(
+              v_flex()
+                .gap(6)
+                .children(
+                  q.options.map((option, o) => {
+                    const picked = current.includes(option.label)
+                    return optionCard(
+                      t,
+                      `omo-q-${qi}-${o}`,
+                      o,
+                      option.label,
+                      option.description,
+                      picked,
+                      current.length > 0,
+                    ).on_click((_e, cx) => {
+                      if (!q.multiSelect) draft.picked[q.id] = picked ? [] : [option.label]
+                      else if (picked) draft.picked[q.id] = current.filter((l) => l !== option.label)
+                      else draft.picked[q.id] = [...current, option.label]
+                      this.draftEdits.set(ask.id, Date.now())
+                      cx.notify()
+                    })
+                  }),
+                ),
+            )
+            .when(own, (el) => el.child(fieldBox(t, own!)))
+        }),
+        ...(comment ? [fieldBox(t, comment)] : []),
+      ],
+      [
+        button(t, 'omo-answer', 'Submit', ready ? 'primary' : 'disabled', (_e, cx) => this.submitQuestion(ask, cx)),
+        button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx)),
+        ...(ask.waitForAnswer
+          ? []
+          : [
+              button(t, 'omo-later', 'Later', 'plain', (_e, cx) => {
+                this.opened.delete(ask.id)
+                cx.notify()
+              }),
+            ]),
+        div().flex_1(),
+        div()
+          .text_size(sized(11))
+          .text_color(t.dim)
+          .child(ready && answered < ask.questions.length ? `${ask.questions.length - answered} left unanswered` : ''),
+      ],
+      { label: ask.waitForAnswer ? 'OMO IS ASKING' : 'OMO ASKS · ANSWER WHEN READY', aside },
+    )
+  }
+
   composer(t: Theme) {
     const items = this.menuRows()
     const composer = this.modelKeys.reduce(
@@ -1815,12 +2160,15 @@ export default class OmoTab extends View {
           .key_context('OmoComposer')
           .on_action(keyAction(COPY), (_e, cx) => this.copy(cx))
           .on_action('omo_follow_up', (_e, cx) => this.submit(cx, true))
-          .on_action('omo_dequeue', (_e, cx) => this.restoreQueue(cx)),
+          .on_action('omo_dequeue', (_e, cx) => (this.ask ? this.openAsk(cx) : this.restoreQueue(cx))),
       ),
     )
     return composer
       .gap(6)
-      .on_key_down((e, cx) => this.composerKey(e, cx))
+      .on_key_down((e, cx) => {
+        this.composerKey(e, cx)
+        this.askKey(e, cx)
+      })
       .when(items.length > 0, (el) => el.child(this.commandMenu(t, items)))
       .child(this.inputBox(t))
   }
@@ -1904,10 +2252,11 @@ export default class OmoTab extends View {
     if (this.connection === 'failed') return { text: `Bridge failed: ${this.failure}`, color: t.blocked }
     if (this.connection === 'connecting') return { text: 'Connecting…', color: t.blocked }
     if (this.connection === 'reconnecting') return { text: 'Reconnecting…', color: t.blocked }
-    if (this.ask) return { text: 'Waiting for you', color: t.blocked }
+    if (this.blocking()) return { text: 'Waiting for you', color: t.blocked }
     const activity = this.activity()
     if (activity) return { text: activity, color: t.working }
     if (this.busy) return { text: 'Working', color: t.working }
+    if (this.asks.length) return { text: 'Question pending', color: t.blocked }
     return { text: 'Idle', color: t.idle }
   }
 
@@ -2151,20 +2500,43 @@ function column() {
   return v_flex().w_full().max_w(820).mx_auto().px(24).min_w_0()
 }
 
-function askPanel(t: Theme, body: Element[], actions: Element[]) {
+function askPanel(
+  t: Theme,
+  body: Element[],
+  actions: Element[],
+  head: { label?: string; border?: `#${string}`; aside?: Element } = {},
+) {
   return v_flex()
     .id('omo-question')
     .max_h(420)
     .rounded(12)
     .bg(t.surface)
     .border(1)
-    .border_color(t.accent)
+    .border_color(head.border ?? t.accent)
     .overflow_hidden()
     .child(
-      div().px(16).pt(14).pb(4).text_size(sized(11)).font_semibold().text_color(t.accent_text).child('OMO IS ASKING'),
+      h_flex()
+        .px(16)
+        .pt(14)
+        .pb(4)
+        .gap(10)
+        .items_center()
+        .child(
+          div()
+            .flex_1()
+            .text_size(sized(11))
+            .font_semibold()
+            .text_color(head.border ?? t.accent_text)
+            .child(head.label ?? 'OMO IS ASKING'),
+        )
+        .when(head.aside, (el) => el.child(head.aside!)),
     )
     .child(v_flex().id('omo-question-body').flex_1().min_h_0().overflow_y_scroll().px(16).py(10).gap(16).children(body))
     .child(h_flex().px(16).py(12).gap(8).border_t(1).border_color(t.border).children(actions))
+}
+
+function fieldBox(t: Theme, state: TextareaState) {
+  return div().px(10).py(6).rounded(8).bg(t.raised).border(1).border_color(t.border).child(Textarea.new(state))
 }
 
 function working(t: Theme, label: string) {

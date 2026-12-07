@@ -64,6 +64,11 @@ function feed(...events: object[]) {
   for (const event of events) tab.handle(event as Event)
 }
 
+function question(id: string, toolCallId: string, waitForAnswer: boolean) {
+  const questions = [{ id: 'a', header: 'Color', question: 'Which?', options: [{ label: 'Red' }], multiSelect: false }]
+  return { type: 'extension_ui_request', method: 'question', id, toolCallId, waitForAnswer, questions, deadlineAtMs: 1 }
+}
+
 describe('streamed events', () => {
   test('build the assistant reply from deltas', () => {
     feed(
@@ -128,6 +133,39 @@ describe('streamed events', () => {
       { type: 'tool_execution_end', toolCallId: 't1' },
     )
     expect(tab.ask).toBeNull()
+  })
+
+  test('keep an answer-later question past its tool call until it resolves', () => {
+    feed(question('q1', 't1', false), { type: 'tool_execution_end', toolCallId: 't1' })
+    expect(tab.ask?.id).toBe('q1')
+    expect(tab.blocking()).toBe(false)
+
+    feed({ type: 'question_updated', id: 'q1', deadlineAtMs: 5_000 })
+    expect(tab.ask).toMatchObject({ deadlineAtMs: 5_000 })
+
+    feed({ type: 'question_resolved', id: 'q1', outcome: 'timed_out', answers: {}, unanswered: ['a'] })
+    expect(tab.ask).toBeNull()
+    expect(tab.items.at(-1)).toEqual({ kind: 'notice', text: '↳ Color: (no answer) (timed out)' })
+  })
+
+  test('show a blocking request ahead of answer-later ones and cycle through them', () => {
+    feed(question('q1', 't1', false), question('q2', 't2', true), question('q3', 't3', false))
+    expect(tab.ask?.id).toBe('q2')
+
+    tab.cycleAsk(1)
+    expect(tab.ask?.id).toBe('q3')
+    tab.cycleAsk(1)
+    expect(tab.ask?.id).toBe('q1')
+  })
+
+  test('restore a draft the bridge replays', () => {
+    feed(question('q1', 't1', false), {
+      type: 'extension_ui_progress',
+      id: 'q1',
+      answers: { a: { selected: [], text: 'teal' } },
+      comment: 'hm',
+    })
+    expect(tab.drafts.get('q1')).toEqual({ picked: { a: [] }, text: { a: 'teal' }, comment: 'hm' })
   })
 
   test("take omo's theme from its extension's status", () => {
@@ -958,6 +996,42 @@ describe('submitting', () => {
     tab.submit(cx)
     expect(sent).toEqual([{ type: 'extension_ui_response', id: 'q1', value: 'Alice' }])
     expect(tab.ask).toBeNull()
+  })
+
+  test('answers a question with picks, typed words and a comment, and sends drafts first', () => {
+    feed(question('q1', 't1', true))
+    Object.assign(tab.drafts.get('q1')!, { picked: { a: ['Red'] }, text: { a: 'darker' }, comment: ' thanks ' })
+    tab.draftEdits.set('q1', 0)
+    tab.flushProgress()
+    tab.submitQuestion(tab.ask as never, cx)
+    expect(sent).toEqual([
+      {
+        type: 'extension_ui_progress',
+        id: 'q1',
+        answers: { a: { selected: ['Red'], text: 'darker' } },
+        comment: ' thanks ',
+      },
+      {
+        type: 'extension_ui_response',
+        id: 'q1',
+        answers: { a: { selected: ['Red'], text: 'darker' } },
+        comment: 'thanks',
+      },
+    ])
+    expect(tab.ask).toBeNull()
+  })
+
+  test('/answer opens the n-th pending request and /answer skip dismisses the shown one', () => {
+    feed(question('q1', 't1', false), question('q2', 't2', false))
+    typed = '/answer 2'
+    tab.submit(cx)
+    expect(tab.ask?.id).toBe('q2')
+    expect(tab.folded(tab.ask!)).toBe(false)
+
+    typed = '/answer skip'
+    tab.submit(cx)
+    expect(sent).toEqual([{ type: 'extension_ui_response', id: 'q2', cancelled: true }])
+    expect(tab.ask?.id).toBe('q1')
   })
 
   test.each([

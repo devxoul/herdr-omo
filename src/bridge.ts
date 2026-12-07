@@ -22,7 +22,9 @@ const omoBin = Bun.which('omo') ?? `${home}/.bun/bin/omo`
 // Background job widgets reach RPC clients only as extension events, which a client has to ask for.
 const omo = Bun.spawn([omoBin, '--mode', 'rpc', '--auto-title-sessions', '--session-id', key], {
   cwd,
-  env: { ...process.env, OMO_TAB_BRIDGE: '1', OMO_RPC_CLIENT_CAPABILITIES: 'extension_events' },
+  // Without the question capability omo asks a question as one plain select per question, losing typed answers,
+  // the comment, the deadline and answer-later questions.
+  env: { ...process.env, OMO_TAB_BRIDGE: '1', OMO_RPC_CLIENT_CAPABILITIES: 'extension_events,question' },
   stdin: 'pipe',
   stdout: 'pipe',
   stderr: 'inherit',
