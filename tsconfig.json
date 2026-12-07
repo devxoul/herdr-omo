@@ -8,6 +8,6 @@
     "noEmit": true,
     "types": ["bun"]
   },
-  "include": ["src"],
-  "exclude": ["src/mod"]
+  "include": ["src", "test"],
+  "exclude": ["src/mod", "test/mod.test.ts"]
 }

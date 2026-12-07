@@ -1,0 +1,250 @@
+import { beforeEach, describe, expect, mock, test } from 'bun:test'
+
+import type { Command, Event, StoredMessage } from '../src/mod/rpc'
+
+// The mod runs inside Herdr; its UI and host modules exist only there. The transcript logic under test uses none.
+const outsideHerdr = (names: string[]) =>
+  Object.fromEntries(
+    names.map((name) => [
+      name,
+      () => {
+        throw new Error(`${name} exists only inside Herdr`)
+      },
+    ]),
+  )
+mock.module('herdr', () =>
+  outsideHerdr(['checking', 'exec', 'home', 'nextCommand', 'panes', 'props', 'run', 'setShared', 'shared', 'theme']),
+)
+mock.module('gpui-kit', () => ({ ...outsideHerdr(['div']), View: class {} }))
+mock.module('gpui-base', () =>
+  outsideHerdr(['h_flex', 'ScrollHandle', 'Textarea', 'TextareaState', 'TextView', 'v_flex']),
+)
+const { default: OmoTab } = await import('../src/mod/main')
+
+let tab: InstanceType<typeof OmoTab>
+let sent: Command[]
+let typed: string
+const cx = { notify() {} } as never
+
+beforeEach(() => {
+  tab = new OmoTab()
+  sent = []
+  typed = ''
+  tab.socket = { write: (line: string) => sent.push(JSON.parse(line)) } as never
+  tab.input = {
+    value: () => typed,
+    set_value: (value: string) => (typed = value),
+    set_selected_range() {},
+  } as never
+})
+
+function feed(...events: object[]) {
+  for (const event of events) tab.handle(event as Event)
+}
+
+describe('streamed events', () => {
+  test('build the assistant reply from deltas', () => {
+    feed(
+      { type: 'agent_start' },
+      { type: 'message_start', message: { role: 'user', content: 'hi' } },
+      { type: 'message_start', message: { role: 'assistant', model: 'model-a' } },
+      { type: 'message_update', assistantMessageEvent: { type: 'thinking_start', contentIndex: 0 } },
+      { type: 'message_update', assistantMessageEvent: { type: 'thinking_delta', contentIndex: 0, delta: 'hm' } },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_start', contentIndex: 1 } },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'hel' } },
+      { type: 'message_update', assistantMessageEvent: { type: 'text_delta', contentIndex: 1, delta: 'lo' } },
+    )
+    expect(tab.busy).toBe(true)
+    expect(tab.model).toBe('model-a')
+    expect(tab.items).toEqual([
+      { kind: 'user', text: 'hi' },
+      {
+        kind: 'assistant',
+        blocks: [
+          { type: 'thinking', text: 'hm' },
+          { type: 'text', text: 'hello' },
+        ],
+      },
+    ])
+
+    feed(
+      { type: 'message_update', assistantMessageEvent: { type: 'text_end', contentIndex: 1, content: 'hello!' } },
+      { type: 'message_end', message: { role: 'assistant', errorMessage: 'overloaded' } },
+      { type: 'agent_end' },
+    )
+    expect(tab.items.at(-2)).toMatchObject({ blocks: [{ text: 'hm' }, { text: 'hello!' }] })
+    expect(tab.items.at(-1)).toEqual({ kind: 'error', text: 'overloaded' })
+    expect(tab.assistant).toBeNull()
+    expect(tab.busy).toBe(false)
+  })
+
+  test('track a tool call through to its result', () => {
+    feed({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'read', args: { path: 'a.ts' } })
+    expect(tab.items).toEqual([{ kind: 'tool', id: 't1', name: 'read', args: { path: 'a.ts' }, done: false }])
+
+    feed({
+      type: 'tool_execution_end',
+      toolCallId: 't1',
+      isError: true,
+      result: { content: [{ type: 'text', text: 'not found' }] },
+    })
+    expect(tab.items[0]).toMatchObject({ done: true, error: true, result: 'not found' })
+  })
+
+  test('hold a question until it is answered', () => {
+    const ask = { type: 'extension_ui_request', id: 'q1', method: 'confirm', title: 'Sure?', message: 'Really?' }
+    feed(ask)
+    expect(tab.ask).toEqual(ask as never)
+
+    feed({ type: 'extension_ui_response', id: 'r1', uiRequestId: 'q1' })
+    expect(tab.ask).toBeNull()
+  })
+
+  test('drop a question when its tool call ends', () => {
+    feed(
+      { type: 'extension_ui_request', id: 'q1', toolCallId: 't1', method: 'input', title: 'Name?' },
+      { type: 'tool_execution_end', toolCallId: 't1' },
+    )
+    expect(tab.ask).toBeNull()
+  })
+
+  test('show notifications as notices', () => {
+    feed({ type: 'extension_ui_request', id: 'n1', method: 'notify', message: 'Saved' })
+    expect(tab.items).toEqual([{ kind: 'notice', text: 'Saved' }])
+  })
+
+  test('explain commands that only work in the TUI', () => {
+    feed({ type: 'response', command: 'prompt', success: false, error: '/model is an interactive command' })
+    expect(tab.items).toEqual([
+      { kind: 'error', text: '/model only works in the TUI. Use Open in TUI to run it there.' },
+    ])
+  })
+
+  test('describe session stats', () => {
+    const tokens = { input: 1200, output: 300, cacheRead: 45_000, cacheWrite: 0, total: 46_500 }
+    const data = { sessionId: 's1', userMessages: 2, assistantMessages: 3, toolCalls: 4, tokens, cost: 0.125 }
+    feed({ type: 'response', command: 'get_session_stats', success: true, data })
+    expect(tab.items).toEqual([
+      {
+        kind: 'notice',
+        text: 'Session s1 · 2 prompts, 3 replies, 4 tool calls · 46.5k tokens (1.2k in, 300 out, 45k cached) · $0.13',
+      },
+    ])
+  })
+
+  test('reload the history after a new session starts', () => {
+    feed({ type: 'response', command: 'new_session', success: true })
+    expect(sent).toEqual([{ type: 'get_messages', id: 'history' }])
+  })
+})
+
+describe('stored history', () => {
+  test('splits assistant messages around their tool calls', () => {
+    const messages: StoredMessage[] = [
+      { role: 'user', content: [{ type: 'text', text: 'fix it' }] },
+      {
+        role: 'assistant',
+        model: 'model-b',
+        content: [
+          { type: 'thinking', thinking: 'plan' },
+          { type: 'text', text: 'Looking.' },
+          { type: 'toolCall', id: 't1', name: 'read', arguments: { path: 'a.ts' } },
+          { type: 'text', text: 'Done.' },
+        ],
+      },
+      { role: 'toolResult', toolCallId: 't1', content: 'contents' },
+      { role: 'custom' },
+    ]
+    feed({ type: 'agent_start' }, { type: 'response', command: 'get_messages', success: true, data: { messages } })
+
+    expect(tab.busy).toBe(false)
+    expect(tab.model).toBe('model-b')
+    expect(tab.items).toEqual([
+      { kind: 'user', text: 'fix it' },
+      {
+        kind: 'assistant',
+        blocks: [
+          { type: 'thinking', text: 'plan' },
+          { type: 'text', text: 'Looking.' },
+        ],
+      },
+      { kind: 'tool', id: 't1', name: 'read', args: { path: 'a.ts' }, done: true, error: false, result: 'contents' },
+      { kind: 'assistant', blocks: [{ type: 'text', text: 'Done.' }] },
+    ])
+  })
+})
+
+describe('command menu', () => {
+  test('lists names starting with the query before names containing it', () => {
+    tab.commands = [
+      { name: 'renew', source: 'extension', syntax: 'slash' },
+      { name: 'goal', source: 'extension', syntax: 'slash' },
+    ]
+    typed = '/ne'
+    expect(tab.menu().map((c) => c.name)).toEqual(['new', 'renew'])
+  })
+
+  test('keeps $skills and /commands apart', () => {
+    tab.commands = [{ name: 'review', source: 'skill', syntax: 'dollar' }]
+    typed = '$'
+    expect(tab.menu().map((c) => c.name)).toEqual(['review'])
+  })
+
+  test('closes once the text is more than a single command word', () => {
+    typed = '/new now'
+    expect(tab.menu()).toEqual([])
+  })
+
+  test('completes the highlighted command with tab', () => {
+    typed = '/comp'
+    tab.menuKey({ key: 'tab' } as never, { notify() {}, stop_propagation() {} } as never)
+    expect(typed).toBe('/compact ')
+    expect(tab.menu()).toEqual([])
+  })
+})
+
+describe('submitting', () => {
+  test('sends a prompt while idle and steers while busy', () => {
+    typed = 'hello'
+    tab.submit(cx)
+    tab.busy = true
+    typed = 'also this'
+    tab.submit(cx)
+    expect(sent).toEqual([
+      { type: 'prompt', message: 'hello' },
+      { type: 'steer', message: 'also this' },
+    ])
+    expect(typed).toBe('')
+  })
+
+  test('answers an input question with the text', () => {
+    feed({ type: 'extension_ui_request', id: 'q1', method: 'input', title: 'Name?' })
+    typed = 'Alice'
+    tab.submit(cx)
+    expect(sent).toEqual([{ type: 'extension_ui_response', id: 'q1', value: 'Alice' }])
+    expect(tab.ask).toBeNull()
+  })
+
+  test.each([
+    ['/new', [{ type: 'new_session' }]],
+    ['/compact', [{ type: 'compact' }]],
+    ['/compact keep the plan', [{ type: 'compact', customInstructions: 'keep the plan' }]],
+    ['/session', [{ type: 'get_session_stats', id: 'stats' }]],
+    ['/name release prep', [{ type: 'set_session_name', name: 'release prep' }]],
+    ['/reload', [{ type: 'reload' }]],
+    ['/name', [{ type: 'prompt', message: '/name' }]],
+    ['/goal ship it', [{ type: 'prompt', message: '/goal ship it' }]],
+  ])('%s', (message, expected) => {
+    tab.menuDismissed = true
+    typed = message
+    tab.submit(cx)
+    expect(sent).toEqual(expected as Command[])
+  })
+
+  test('picks the highlighted command instead of sending a half-typed one', () => {
+    typed = '/ses'
+    tab.submit(cx)
+    expect(sent).toEqual([])
+    expect(typed).toBe('/session ')
+  })
+})
