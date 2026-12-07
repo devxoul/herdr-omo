@@ -19,6 +19,8 @@ const HC = Bun.which('hc') ?? `${HOME}/.local/bin/hc`
 const HERDR = Bun.which('herdr-app') ?? `${HOME}/.local/bin/herdr-app`
 const BUN = process.execPath
 
+type PaneContent = { mod: string; props: object } | { argv: string[] }
+
 const { positionals, values } = parseArgs({
   allowPositionals: true,
   options: {
@@ -73,13 +75,13 @@ async function ownPane(): Promise<{ pane: string; terminal: string } | undefined
   return spaces.flatMap((s) => s.tabs.flatMap((t) => t.terminals)).find((t) => t.terminal === terminal)
 }
 
-async function split(pane: string, content: { mod: string; props: object } | { argv: string[] }): Promise<string> {
+async function split(pane: string, content: PaneContent): Promise<string> {
   const { pane: next } = await herdr<{ pane: string }>('pane.split', { pane, direction: 'right', ...content })
   return next
 }
 
 // herdr has no "replace pane": split beside it with the new content, then close the old one.
-async function replacePane(pane: string, content: { mod: string; props: object } | { argv: string[] }) {
+async function replacePane(pane: string, content: PaneContent) {
   const next = await split(pane, content)
   await herdr('pane.focus', { pane: next })
   await herdr('pane.close', { pane })

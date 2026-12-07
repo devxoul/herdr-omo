@@ -12,7 +12,7 @@ import type { AsyncContext, ClickEvent, Context, Element, KeyEvent, NativeElemen
 import { checking, exec, home, nextCommand, panes, props, run, setShared, shared, theme } from 'herdr'
 
 import { textOf } from './rpc'
-import type { AnswerResponse, Ask, Command, Event, SessionStats, SlashCommand, StoredMessage } from './rpc'
+import type { AnswerResponse, Ask, Command, Content, Event, SessionStats, SlashCommand, StoredMessage } from './rpc'
 
 const RECOMMENDED = /\s*\(recommended\)\s*/i
 // Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
@@ -88,7 +88,7 @@ export default class OmoTab extends View {
     this.connect(cx)
     // Opened by homo or a hand-off, the new GUI pane is the focused one; its input claims the pane once focused.
     const focusIfShown = () => {
-      if (panes().some((p) => p.mod === 'omo' && p.focused)) this.input.focus()
+      if (focusedOmoPane()) this.input.focus()
     }
     focusIfShown()
     cx.timer.after(600, focusIfShown)
@@ -108,7 +108,7 @@ export default class OmoTab extends View {
   // is kept per session in shared state, so a reloaded copy knows it, and the folder is published per pane so herdr's
   // new-tab menu (neo-new-menu) can open tabs where this session works.
   claimPane() {
-    const pane = panes().find((p) => p.mod === 'omo' && p.focused)?.pane
+    const pane = focusedOmoPane()
     if (!pane || pane === this.ownPane) return
     this.ownPane = pane
     const live = new Set(panes().map((p) => p.pane))
@@ -228,22 +228,13 @@ export default class OmoTab extends View {
           this.assistant = null
         }
         break
-      case 'tool_execution_start': {
-        const tool: Tool = { kind: 'tool', id: msg.toolCallId, name: msg.toolName, args: msg.args ?? {}, done: false }
-        this.tools.set(msg.toolCallId, tool)
-        this.items.push(tool)
+      case 'tool_execution_start':
+        this.addTool(msg.toolCallId, msg.toolName, msg.args)
         break
-      }
-      case 'tool_execution_end': {
-        const tool = this.tools.get(msg.toolCallId)
-        if (tool) {
-          tool.done = true
-          tool.error = Boolean(msg.isError)
-          tool.result = textOf(msg.result?.content)
-        }
+      case 'tool_execution_end':
+        this.finishTool(msg.toolCallId, msg.isError, msg.result?.content)
         if (this.ask?.toolCallId === msg.toolCallId) this.ask = null
         break
-      }
       case 'agent_start':
         this.busy = true
         break
@@ -298,24 +289,30 @@ export default class OmoTab extends View {
           else if (c.type === 'thinking') blocks.push({ type: 'thinking', text: c.thinking })
           else {
             flush()
-            const tool: Tool = { kind: 'tool', id: c.id, name: c.name, args: c.arguments ?? {}, done: false }
-            this.tools.set(c.id, tool)
-            this.items.push(tool)
+            this.addTool(c.id, c.name, c.arguments)
           }
         }
         flush()
         if (m.errorMessage) this.items.push({ kind: 'error', text: m.errorMessage })
-      } else if (m.role === 'toolResult') {
-        const tool = this.tools.get(m.toolCallId)
-        if (tool) Object.assign(tool, { done: true, error: Boolean(m.isError), result: textOf(m.content) })
-      }
+      } else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.isError, m.content)
     }
+  }
+
+  addTool(id: string, name: string, args: Record<string, unknown> | undefined) {
+    const tool: Tool = { kind: 'tool', id, name, args: args ?? {}, done: false }
+    this.tools.set(id, tool)
+    this.items.push(tool)
+  }
+
+  finishTool(id: string, isError: boolean | undefined, content: Content) {
+    const tool = this.tools.get(id)
+    if (tool) Object.assign(tool, { done: true, error: Boolean(isError), result: textOf(content) })
   }
 
   // Leaves the GUI for a terminal in the same spot (cli.ts `tui` / `shell`): an omo TUI on this session, or the shell
   // `homo` replaced. The click focused this pane, which is how the view learns its own pane id.
   leave(to: 'tui' | 'shell', cx: Context) {
-    const pane = panes().find((p) => p.mod === 'omo' && p.focused)?.pane
+    const pane = focusedOmoPane()
     if (!pane || this.switching) return
     this.switching = true
     cx.notify()
@@ -521,13 +518,11 @@ export default class OmoTab extends View {
           .justify_end()
           .child(div().max_w(560).px(14).py(9).rounded(14).bg(t.raised).whitespace_normal().child(item.text))
       case 'assistant': {
-        const blocks = item.blocks.flatMap((block, b) =>
-          !block?.text.trim()
-            ? []
-            : block.type === 'thinking'
-              ? [this.thinking(t, block, `think-${i}-${b}`)]
-              : [TextView.markdown(`md-${i}-${b}`, block.text)],
-        )
+        const blocks = item.blocks.flatMap((block, b) => {
+          if (!block?.text.trim()) return []
+          if (block.type === 'thinking') return [this.thinking(t, block, `think-${i}-${b}`)]
+          return [TextView.markdown(`md-${i}-${b}`, block.text)]
+        })
         return blocks.length ? v_flex().gap(10).min_w_0().children(blocks) : null
       }
       case 'error':
@@ -721,11 +716,9 @@ export default class OmoTab extends View {
                         picked,
                         current.length > 0,
                       ).on_click((_e, cx) => {
-                        this.picked[q.id] = !q.multiSelect
-                          ? [option.label]
-                          : picked
-                            ? current.filter((l) => l !== option.label)
-                            : [...current, option.label]
+                        if (!q.multiSelect) this.picked[q.id] = [option.label]
+                        else if (picked) this.picked[q.id] = current.filter((l) => l !== option.label)
+                        else this.picked[q.id] = [...current, option.label]
                         cx.notify()
                       })
                     }),
@@ -832,23 +825,17 @@ export default class OmoTab extends View {
       )
   }
 
+  status(t: Theme): { text: string; color: `#${string}` } {
+    if (this.connection === 'failed') return { text: `Bridge failed: ${this.failure}`, color: t.blocked }
+    if (this.connection === 'connecting') return { text: 'Connecting…', color: t.blocked }
+    if (this.connection === 'reconnecting') return { text: 'Reconnecting…', color: t.blocked }
+    if (this.ask) return { text: 'Waiting for you', color: t.blocked }
+    if (this.busy) return { text: 'Working', color: t.working }
+    return { text: 'Idle', color: t.idle }
+  }
+
   footer(t: Theme) {
-    const status =
-      this.connection !== 'connected'
-        ? {
-            text:
-              this.connection === 'failed'
-                ? `Bridge failed: ${this.failure}`
-                : this.connection === 'connecting'
-                  ? 'Connecting…'
-                  : 'Reconnecting…',
-            color: t.blocked,
-          }
-        : this.ask
-          ? { text: 'Waiting for you', color: t.blocked }
-          : this.busy
-            ? { text: 'Working', color: t.working }
-            : { text: 'Idle', color: t.idle }
+    const status = this.status(t)
     return h_flex()
       .px(4)
       .gap(10)
@@ -883,6 +870,10 @@ export default class OmoTab extends View {
           .child(div().child(status.text)),
       )
   }
+}
+
+function focusedOmoPane(): string | undefined {
+  return panes().find((p) => p.mod === 'omo' && p.focused)?.pane
 }
 
 // The readable column every part of the tab lines up on, centered on wide panes.

@@ -1,9 +1,9 @@
-import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
-
 // Keeps one `omo --mode rpc` session alive for an omo tab and relays its JSONL over a localhost TCP socket,
 // because Herdr mods can open TCP sockets but can't spawn long-lived processes or read their stdout.
 // Started by the mod through herdr-core (`hc run --bg`), so it outlives Herdr window reloads.
 // Usage: bun bridge.ts <key> <cwd>   (key doubles as the omo session id, so reopening resumes it)
+import { mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+
 import type { Socket } from 'bun'
 
 import { STATE_DIR, stateFile } from './paths'
