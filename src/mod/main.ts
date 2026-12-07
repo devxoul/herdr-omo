@@ -27,6 +27,18 @@ import {
   theme,
 } from 'herdr'
 
+import {
+  atCompletion,
+  atToken,
+  fileMatches,
+  listFiles,
+  PromptHistory,
+  readClipboard,
+  readImage,
+  searchHistory,
+  shellRun,
+} from './composer'
+import type { Attachment } from './composer'
 import { jobArea, statusLine, widgetBlock } from './extension-ui'
 import type { Widget } from './extension-ui'
 import { glyphOf, inlineRuns, wrapRuns } from './inline'
@@ -43,10 +55,12 @@ import { textOf, THEME_STATUS } from './rpc'
 import type {
   AnswerResponse,
   Ask,
+  BashResult,
   Command,
   CompactionReason,
   Content,
   Event,
+  Image,
   Model,
   OmoTheme,
   QuestionAsk,
@@ -128,11 +142,25 @@ type Tool = {
   error?: boolean
   result?: string
 }
+// A `!cmd` run: its output streams in until omo answers the command.
+type Bash = {
+  kind: 'bash'
+  id: string
+  command: string
+  excluded: boolean
+  output: string
+  done: boolean
+  result?: BashResult
+  error?: string
+}
 type Item =
-  | { kind: 'user' | 'error' | 'warning' | 'notice'; text: string }
+  | { kind: 'user'; text: string; images?: number }
+  | { kind: 'error' | 'warning' | 'notice'; text: string }
   | { kind: 'assistant'; blocks: (Block | undefined)[] }
   | Tool
-// A line of the menu over the composer: a command to complete, or a model or thinking level to pick.
+  | Bash
+// A line of the menu over the composer: a command to complete, a model or thinking level to pick, an earlier prompt
+// or a file path to fill in.
 type MenuRow = { label: string; detail?: string; current?: boolean; pick: (cx: Context) => void }
 
 export default class OmoTab extends View {
@@ -182,6 +210,13 @@ export default class OmoTab extends View {
   commands: SlashCommand[] = []
   menuAt = 0
   menuDismissed = false
+  history = new PromptHistory()
+  // Ctrl+R: the menu lists earlier prompts matching the composer's text.
+  searching = false
+  // The session folder's files for `@` completion, listed when an `@path` starts and dropped when it ends.
+  files: string[] | null = null
+  attachments: Attachment[] = []
+  runningBash: Bash | null = null
   shell: string | null = null
   ownPane: string | null = null
   paneFocused = false
@@ -267,8 +302,11 @@ export default class OmoTab extends View {
       this.menuAt = 0
       this.menuDismissed = false
       this.refreshPicker()
+      this.history.edited(this.input.value())
+      this.followAtToken(cx)
       cx.notify()
     })
+    this.input.on('paste_other', (_e, cx) => this.pasteOther(cx))
     for (const event of ['focus', 'blur'] as const)
       this.input.on(event, (_e, cx) => {
         this.inputFocused = event === 'focus'
@@ -567,6 +605,7 @@ export default class OmoTab extends View {
     this.rowHeights.clear()
     this.queued = []
     this.editing = null
+    this.runningBash = null
     this.clearRunning()
   }
 
@@ -626,7 +665,7 @@ export default class OmoTab extends View {
     switch (msg.type) {
       case 'message_start': {
         const m = msg.message
-        if (m.role === 'user') this.items.push({ kind: 'user', text: textOf(m.content) })
+        if (m.role === 'user') this.items.push(userItem(m.content))
         else if (m.role === 'assistant') {
           this.startAssistant()
           this.model = m.model ?? this.model
@@ -724,6 +763,20 @@ export default class OmoTab extends View {
           text: `${msg.provider}: switched account ${msg.from} → ${msg.to} (${msg.reason}).`,
         })
         break
+      case 'bash':
+        this.runningBash = {
+          kind: 'bash',
+          id: msg.id,
+          command: msg.command,
+          excluded: Boolean(msg.excludeFromContext),
+          output: '',
+          done: false,
+        }
+        this.items.push(this.runningBash)
+        break
+      case 'bash_execution_update':
+        if (this.runningBash) this.runningBash.output += msg.delta
+        break
       case 'extension_ui_request':
         if (
           msg.method === 'question' ||
@@ -806,7 +859,8 @@ export default class OmoTab extends View {
         this.setQueue(msg.ordered)
         break
       case 'response':
-        if (msg.command === 'get_messages' && msg.success) this.loadMessages(msg.data.messages)
+        if (msg.command === 'bash') this.finishBash(msg)
+        else if (msg.command === 'get_messages' && msg.success) this.loadMessages(msg.data.messages)
         else if (msg.command === 'get_commands' && msg.success) this.commands = msg.data.commands
         else if (msg.command === 'get_state' && msg.success) {
           this.sessionName = msg.data.sessionName ?? null
@@ -867,8 +921,13 @@ export default class OmoTab extends View {
   loadMessages(messages: StoredMessage[]) {
     this.reset()
     for (const m of messages) {
-      if (m.role === 'user') this.items.push({ kind: 'user', text: textOf(m.content) })
-      else if (m.role === 'assistant') {
+      if (m.role === 'user') this.items.push(userItem(m.content))
+      else if (m.role === 'bashExecution') {
+        const { command, excludeFromContext, ...result } = m
+        const id = `stored-${this.items.length}`
+        const excluded = Boolean(excludeFromContext)
+        this.items.push({ kind: 'bash', id, command, excluded, output: result.output, done: true, result })
+      } else if (m.role === 'assistant') {
         this.model = m.model ?? this.model
         const blocks: Block[] = []
         const flush = () => {
@@ -886,6 +945,15 @@ export default class OmoTab extends View {
         if (m.errorMessage) this.items.push({ kind: 'error', text: m.errorMessage })
       } else if (m.role === 'toolResult') this.finishTool(m.toolCallId, m.isError, m.content)
     }
+  }
+
+  finishBash(msg: Extract<Event, { type: 'response'; command: 'bash' }>) {
+    const bash = this.items.find((i): i is Bash => i.kind === 'bash' && i.id === msg.id)
+    if (!bash) return
+    bash.done = true
+    if (msg.success) bash.result = msg.data
+    else bash.error = msg.error ?? 'The command failed'
+    if (this.runningBash === bash) this.runningBash = null
   }
 
   addTool(id: string, name: string, args: Record<string, unknown> | undefined) {
@@ -983,19 +1051,21 @@ export default class OmoTab extends View {
   // Enter steers a busy omo; Alt+Enter (followUp) queues the message until omo has finished. Idle, both prompt.
   submit(cx: Context, followUp = false) {
     const message = this.input.value().trim()
+    const images = this.attachments.map((a) => a.image)
     // Enter on an empty composer opens a folded question, as in the TUI.
-    if (!message && this.ask && this.folded(this.ask)) {
+    if (!message && !images.length && this.ask && this.folded(this.ask)) {
       this.opened.add(this.ask.id)
       return cx.notify()
     }
-    if (!message || !this.socket) return
-    const option = this.pickerRows()[this.menuAt]
+    if ((!message && !images.length) || !this.socket) return
+    const option = this.pickerRows()[this.menuAt] ?? this.fillRows()?.[this.menuAt]
     if (option) return option.pick(cx)
     // Enter on a half-typed command picks the highlighted one rather than sending what was typed.
     const picked = this.menu()[this.menuAt]
     if (picked && invocation(picked) !== message) return this.complete(picked, cx)
     if (!pickerOf(`${message} `)) this.draft = null
     this.input.set_value('')
+    this.searching = false
     this.pinned = true
     if (this.editing) {
       const { input, draft } = this.editing
@@ -1010,14 +1080,18 @@ export default class OmoTab extends View {
       this.input.set_value(draft)
       this.editing = null
     } else if (this.ask?.method === 'input') this.answer({ value: message }, cx)
-    else this.prompt(message, cx, followUp)
+    else if (!this.runShell(message)) {
+      this.prompt(message, cx, followUp, images)
+      this.attachments = []
+    }
     cx.notify()
   }
 
   // What the person sends: typed, or a choice a widget offers.
-  prompt(message: string, cx: Context, followUp = false) {
-    if (!this.runBuiltin(message, cx))
-      this.send({ type: this.busy ? (followUp ? 'follow_up' : 'steer') : 'prompt', message })
+  prompt(message: string, cx: Context, followUp = false, images: Image[] = []) {
+    if (this.runBuiltin(message, cx)) return
+    const type = this.busy ? (followUp ? 'follow_up' : 'steer') : 'prompt'
+    this.send({ type, message, ...(images.length ? { images } : {}) })
   }
 
   pickWidgetAction(command: string, cx: Context) {
@@ -1064,9 +1138,13 @@ export default class OmoTab extends View {
     cx.notify()
   }
 
+  // Stops a turn, and a `!cmd` running beside it.
   stop(cx: Context) {
-    this.restoreQueue(cx, true)
-    this.send({ type: 'abort' })
+    if (this.runningBash) this.send({ type: 'abort_bash' })
+    if (this.busy) {
+      this.restoreQueue(cx, true)
+      this.send({ type: 'abort' })
+    }
     cx.notify()
   }
 
@@ -1102,6 +1180,26 @@ export default class OmoTab extends View {
     const current = kind === 'steer' ? this.steeringMode : this.followUpMode
     this.setQueueMode(kind, current === 'all' ? 'one-at-a-time' : 'all')
     cx.notify()
+  }
+
+  // `!cmd` and `!!cmd` run in omo's shell; the bridge's echo of the command starts its row (handle).
+  runShell(message: string): boolean {
+    const run = shellRun(message)
+    if (!run) return false
+    const exclude = run.excludeFromContext ? { excludeFromContext: true } : {}
+    this.send({ type: 'bash', id: `bash-${Date.now()}`, command: run.command, ...exclude })
+    return true
+  }
+
+  // Earlier prompts and shell runs, oldest first, as Up/Down and Ctrl+R browse them.
+  historyEntries(): string[] {
+    const entries: string[] = []
+    for (const item of this.items) {
+      const entry =
+        item.kind === 'user' ? item.text : item.kind === 'bash' ? `${item.excluded ? '!!' : '!'}${item.command}` : ''
+      if (entry.trim() && entry !== entries.at(-1)) entries.push(entry)
+    }
+    return entries
   }
 
   // omo's own TUI commands aren't in get_commands; these have an RPC call of their own. Everything else that starts
@@ -1240,12 +1338,41 @@ export default class OmoTab extends View {
   }
 
   menuRows(): MenuRow[] {
+    const fill = this.fillRows()
+    if (fill) return fill
     const commands = this.menu().map((c) => ({
       label: invocation(c),
       detail: c.description,
       pick: (cx: Context) => this.complete(c, cx),
     }))
     return [...this.pickerRows(), ...commands]
+  }
+
+  // Rows that fill the composer in: earlier prompts while searching (ctrl-r), else files for an `@path` at the cursor.
+  // Null when neither applies.
+  fillRows(): MenuRow[] | null {
+    const typed = this.input.value()
+    const fill = (text: string, cursor: number) => (cx: Context) => {
+      this.input.set_value(text)
+      this.input.set_selected_range({ start: cursor, end: cursor })
+      this.searching = false
+      this.menuAt = 0
+      cx.notify()
+    }
+    if (this.searching)
+      return searchHistory(this.historyEntries(), typed).map((entry) => ({
+        label: entry,
+        pick: fill(entry, entry.length),
+      }))
+    const cursor = this.input.selected_range().end
+    const at = this.menuDismissed ? null : atToken(typed, cursor)
+    if (!at) return null
+    const after = typed.slice(cursor)
+    return fileMatches(this.files ?? [], at.query).map((path) => {
+      const completion = /^\s/.test(after) ? atCompletion(path).trimEnd() : atCompletion(path)
+      const before = typed.slice(0, at.start) + completion
+      return { label: path, pick: fill(before + after, before.length) }
+    })
   }
 
   // What the command menu offers for the text typed so far: only while it is a single /word or $word.
@@ -1270,8 +1397,13 @@ export default class OmoTab extends View {
 
   menuKey(e: KeyEvent, cx: Context) {
     const items = this.menuRows()
+    if (e.keystroke === 'ctrl-r') {
+      this.searching = !this.searching
+      this.menuAt = 0
+    }
     // A picker is open from the moment it takes the composer, before omo's list arrives.
-    if (e.key === 'escape' && this.picker) this.closePicker()
+    else if (e.key === 'escape' && this.picker) this.closePicker()
+    else if (e.key === 'escape' && this.searching) this.searching = false
     else if (!items.length) return
     else if (e.key === 'down') this.menuAt = (this.menuAt + 1) % items.length
     else if (e.key === 'up') this.menuAt = (this.menuAt + items.length - 1) % items.length
@@ -1282,10 +1414,88 @@ export default class OmoTab extends View {
     cx.notify()
   }
 
+  // Up on the first line and Down on the last step through earlier prompts, as in the TUI; elsewhere they move the
+  // cursor.
+  browseHistory(e: KeyEvent): boolean {
+    const value = this.input.value()
+    const { start, end } = this.input.selected_range()
+    if (start !== end) return false
+    let next: string | null = null
+    if (e.keystroke === 'up' && !value.slice(0, start).includes('\n'))
+      next = this.history.older(this.historyEntries(), value)
+    else if (e.keystroke === 'down' && !value.slice(end).includes('\n'))
+      next = this.history.newer(this.historyEntries())
+    if (next === null) return false
+    this.input.set_value(next)
+    this.input.set_selected_range({ start: next.length, end: next.length })
+    return true
+  }
+
+  // Lists the folder's files when an `@path` starts, and forgets them when it ends, so the next one sees new files.
+  followAtToken(cx: Context) {
+    const typing = atToken(this.input.value(), this.input.selected_range().end) !== null
+    if (!typing) this.files = null
+    else if (!this.files) {
+      this.files = []
+      cx.spawn(async (cx) => {
+        try {
+          this.files = await listFiles(this.cwd)
+        } catch (error) {
+          this.items.push({ kind: 'error', text: `Couldn't list files for @: ${errorMessage(error)}` })
+        }
+        cx.notify()
+      })
+    }
+  }
+
+  // A paste with no text: copied files or an image on the clipboard.
+  pasteOther(cx: Context) {
+    cx.spawn(async (cx) => {
+      try {
+        const clipboard = await readClipboard()
+        if (clipboard.paths) await this.attachFiles(clipboard.paths)
+        else if (clipboard.png) {
+          const image = { type: 'image', data: clipboard.png, mimeType: 'image/png' } as const
+          this.attachments.push({ name: 'Pasted image', image })
+        }
+      } catch (error) {
+        this.items.push({ kind: 'error', text: `Couldn't paste: ${errorMessage(error)}` })
+      }
+      cx.notify()
+    })
+  }
+
+  drop(paths: string[], cx: Context) {
+    cx.spawn(async (cx) => {
+      try {
+        await this.attachFiles(paths)
+      } catch (error) {
+        this.items.push({ kind: 'error', text: `Couldn't attach: ${errorMessage(error)}` })
+      }
+      this.input.focus()
+      cx.notify()
+    })
+  }
+
+  // Images go with the next prompt; other files go in the text as their paths, as a terminal pastes a dropped file.
+  async attachFiles(paths: string[]) {
+    const others: string[] = []
+    for (const path of paths) {
+      const attachment = await readImage(path)
+      if (attachment) this.attachments.push(attachment)
+      else others.push(/\s/.test(path) ? `"${path}"` : path)
+    }
+    if (!others.length) return
+    const { start } = this.input.selected_range()
+    const spaced = start > 0 && !/\s/.test(this.input.value()[start - 1]!)
+    this.input.replace(`${spaced ? ' ' : ''}${others.join(' ')} `)
+  }
+
   composerKey(e: KeyEvent, cx: Context) {
-    if (this.picker || this.menuRows().length) return this.menuKey(e, cx)
+    if (this.picker || this.searching || e.keystroke === 'ctrl-r' || this.menuRows().length) return this.menuKey(e, cx)
     if (e.keystroke === 'escape' && this.editing) this.cancelEdit(cx)
-    else return
+    // History would replace a queued message being edited.
+    else if (this.editing || !this.browseHistory(e)) return
     cx.stop_propagation()
     cx.notify()
   }
@@ -1500,6 +1710,7 @@ export default class OmoTab extends View {
         .on_mouse_down('left', (e, cx) => this.pressTab(e.position, cx))
         .on_window_mouse_up('left', () => (this.dragging = false))
         .on_mouse_up('left', () => this.input.focus())
+        .on_drop((e, cx) => this.drop(e.paths, cx))
         .child(
           v_flex()
             .relative()
@@ -1750,15 +1961,26 @@ export default class OmoTab extends View {
         return h_flex()
           .justify_end()
           .child(
-            div()
+            v_flex()
               .max_w(560)
               .min_w_0()
               .px(14)
               .py(9)
+              .gap(4)
               .rounded(14)
               .bg(t.raised)
-              .child(plain(`user-${i}`, item.text)),
+              .when(Boolean(item.text), (el) => el.child(plain(`user-${i}`, item.text)))
+              .when(Boolean(item.images), (el) =>
+                el.child(
+                  div()
+                    .text_size(sized(12))
+                    .text_color(t.muted)
+                    .child(item.images === 1 ? '▣ 1 image' : `▣ ${item.images} images`),
+                ),
+              ),
           )
+      case 'bash':
+        return this.bash(t, item, i)
       case 'error':
       case 'warning': {
         const color = item.kind === 'error' ? t.error : t.warning
@@ -1784,6 +2006,86 @@ export default class OmoTab extends View {
           .text_size(sized(12))
           .child(plain(`notice-${i}`, item.text))
     }
+  }
+
+  // A `!cmd` run as the TUI shows one: the command, its output as it streams, and how it ended.
+  bash(t: Theme, item: Bash, i: number) {
+    const failed = Boolean(item.error) || item.result?.cancelled || (item.result?.exitCode ?? 0) !== 0
+    const [mark, color] = !item.done ? ['○', t.working] : failed ? ['✕', t.error] : ['✓', t.success]
+    const ending = item.error
+      ? item.error
+      : item.result?.cancelled
+        ? 'Cancelled'
+        : item.result?.exitCode
+          ? `Exit ${item.result.exitCode}`
+          : ''
+    const notes = [ending, item.excluded ? 'Not sent to omo' : ''].filter(Boolean).join(' · ')
+    const output = item.output.replace(/\s+$/, '')
+    return v_flex()
+      .id(`bash-${i}`)
+      .min_w_0()
+      .rounded(10)
+      .border(1)
+      .border_color(t.border)
+      .bg(t.surface)
+      .overflow_hidden()
+      .child(
+        h_flex()
+          .h(32)
+          .px(12)
+          .gap(10)
+          .items_center()
+          .min_w_0()
+          .child(div().w(12).flex_none().text_size(sized(12)).text_color(color).child(mark))
+          .child(
+            div()
+              .flex_none()
+              .text_size(sized(12))
+              .font_medium()
+              .text_color(t.tool_title)
+              .child(item.excluded ? '!!' : '!'),
+          )
+          .child(div().flex_1().min_w_0().truncate().text_size(sized(12)).child(item.command.split('\n')[0]!))
+          .when(Boolean(notes), (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .text_size(sized(11))
+                .text_color(failed ? t.error : t.dim)
+                .child(notes),
+            ),
+          ),
+      )
+      .when(Boolean(output), (el) =>
+        el.child(
+          div()
+            .id(`bash-${i}-output`)
+            .max_h(260)
+            .overflow_y_scroll()
+            .px(12)
+            .py(10)
+            .bg(t.canvas)
+            .border_t(1)
+            .border_color(t.border)
+            .text_color(t.tool_output)
+            .text_size(sized(12))
+            .line_height(1.45)
+            // The tail, as a terminal leaves it on screen.
+            .child(plain(`bash-${i}-output-text`, output.slice(-8000))),
+        ),
+      )
+      .when(Boolean(item.result?.truncated), (el) =>
+        el.child(
+          div()
+            .px(12)
+            .py(6)
+            .border_t(1)
+            .border_color(t.border)
+            .text_size(sized(11))
+            .text_color(t.dim)
+            .child(plain(`bash-${i}-full`, `Output truncated. Full output: ${item.result!.fullOutputPath ?? ''}`)),
+        ),
+      )
   }
 
   thinking(t: Theme, block: Block, id: string) {
@@ -2169,7 +2471,8 @@ export default class OmoTab extends View {
         this.composerKey(e, cx)
         this.askKey(e, cx)
       })
-      .when(items.length > 0, (el) => el.child(this.commandMenu(t, items)))
+      .when(items.length > 0 || this.searching, (el) => el.child(this.commandMenu(t, items)))
+      .when(this.attachments.length > 0, (el) => el.child(this.attachmentRow(t)))
       .child(this.inputBox(t))
   }
 
@@ -2182,6 +2485,16 @@ export default class OmoTab extends View {
       .bg(t.popover)
       .border(1)
       .border_color(t.border)
+      .when(this.searching, (el) =>
+        el.child(
+          div()
+            .px(10)
+            .py(4)
+            .text_size(sized(11))
+            .text_color(t.dim)
+            .child(items.length ? 'Earlier prompts · ⇥ pick · esc close' : 'No earlier prompt matches'),
+        ),
+      )
       .children(
         items.map((row, i) =>
           h_flex()
@@ -2196,7 +2509,15 @@ export default class OmoTab extends View {
             .when(i === at, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => row.pick(cx))
-            .child(div().flex_none().font_medium().text_size(sized(12.5)).child(row.label))
+            .child(
+              div()
+                .flex_shrink(1)
+                .min_w_0()
+                .truncate()
+                .font_medium()
+                .text_size(sized(12.5))
+                .child(row.label.split('\n')[0]!),
+            )
             .child(
               div()
                 .flex_1()
@@ -2211,8 +2532,51 @@ export default class OmoTab extends View {
       )
   }
 
+  // The images going with the next prompt, each removable.
+  attachmentRow(t: Theme) {
+    return h_flex()
+      .gap(6)
+      .flex_wrap()
+      .children(
+        this.attachments.map((attachment, i) =>
+          h_flex()
+            .id(`omo-attachment-${i}`)
+            .h(26)
+            .pl(10)
+            .pr(4)
+            .gap(6)
+            .items_center()
+            .rounded(8)
+            .bg(t.raised)
+            .border(1)
+            .border_color(t.border)
+            .text_size(sized(12))
+            .child(div().text_color(t.muted).child('▣'))
+            .child(div().max_w(220).truncate().child(attachment.name))
+            .child(
+              div()
+                .id(`omo-attachment-${i}-remove`)
+                .w(18)
+                .h(18)
+                .rounded(4)
+                .flex()
+                .items_center()
+                .justify_center()
+                .text_color(t.dim)
+                .cursor_pointer()
+                .hover((s) => s.bg(t.hover))
+                .on_click((_e, cx) => {
+                  this.attachments.splice(i, 1)
+                  cx.notify()
+                })
+                .child('×'),
+            ),
+        ),
+      )
+  }
+
   inputBox(t: Theme) {
-    const ready = Boolean(this.socket) && this.input.value().trim().length > 0
+    const ready = Boolean(this.socket) && (this.input.value().trim().length > 0 || this.attachments.length > 0)
     return h_flex()
       .items_center()
       .gap(8)
@@ -2256,6 +2620,7 @@ export default class OmoTab extends View {
     const activity = this.activity()
     if (activity) return { text: activity, color: t.working }
     if (this.busy) return { text: 'Working', color: t.working }
+    if (this.runningBash) return { text: 'Running command', color: t.working }
     if (this.asks.length) return { text: 'Question pending', color: t.blocked }
     return { text: 'Idle', color: t.idle }
   }
@@ -2271,7 +2636,7 @@ export default class OmoTab extends View {
   stopButton(t: Theme) {
     if (this.retry) return button(t, 'omo-stop', 'Cancel retry', 'small', () => this.send({ type: 'abort_retry' }))
     if (this.compacting) return button(t, 'omo-stop', 'Cancel', 'small', () => this.send({ type: 'abort_compaction' }))
-    if (this.busy) return button(t, 'omo-stop', 'Stop', 'small', (_e, cx) => this.stop(cx))
+    if (this.busy || this.runningBash) return button(t, 'omo-stop', 'Stop', 'small', (_e, cx) => this.stop(cx))
     return null
   }
 
@@ -2995,6 +3360,11 @@ const BUILTINS: SlashCommand[] = [
     syntax: 'slash',
   },
 ]
+
+function userItem(content: Content): Item {
+  const images = Array.isArray(content) ? content.filter((c) => c.type === 'image').length : 0
+  return images ? { kind: 'user', text: textOf(content), images } : { kind: 'user', text: textOf(content) }
+}
 
 function invocation(command: SlashCommand): string {
   return `${command.syntax === 'dollar' ? '$' : '/'}${command.name}`

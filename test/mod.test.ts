@@ -40,12 +40,16 @@ const { default: OmoTab } = await import('../src/mod/main')
 let tab: InstanceType<typeof OmoTab>
 let sent: Command[]
 let typed: string
+// Where the input's cursor is; null keeps it at the end of the text.
+let cursor: number | null
 const cx = { notify() {} } as never
+const keys = { notify() {}, stop_propagation() {} } as never
 
 beforeEach(() => {
   tab = new OmoTab()
   sent = []
   typed = ''
+  cursor = null
   bindings = []
   ran = []
   paneList = []
@@ -54,8 +58,12 @@ beforeEach(() => {
   tab.socket = { write: (line: string) => sent.push(JSON.parse(line)) } as never
   tab.input = {
     value: () => typed,
-    set_value: (value: string) => (typed = value),
-    set_selected_range() {},
+    set_value: (value: string) => {
+      typed = value
+      cursor = null
+    },
+    selected_range: () => ({ start: cursor ?? typed.length, end: cursor ?? typed.length }),
+    set_selected_range: (range: { end: number }) => (cursor = range.end),
     focus() {},
   } as never
 })
@@ -748,13 +756,13 @@ describe('command menu', () => {
       { name: 'goal', source: 'extension', syntax: 'slash' },
     ]
     typed = '/ne'
-    expect(tab.menu().map((c) => c.name)).toEqual(['new', 'renew'])
+    expect(tab.menuRows().map((c) => c.label)).toEqual(['/new', '/renew'])
   })
 
   test('keeps $skills and /commands apart', () => {
     tab.commands = [{ name: 'review', source: 'skill', syntax: 'dollar' }]
     typed = '$'
-    expect(tab.menu().map((c) => c.name)).toEqual(['review'])
+    expect(tab.menuRows().map((c) => c.label)).toEqual(['$review'])
   })
 
   test('closes once the text is more than a single command word', () => {
@@ -764,9 +772,135 @@ describe('command menu', () => {
 
   test('completes the highlighted command with tab', () => {
     typed = '/comp'
-    tab.menuKey({ key: 'tab' } as never, { notify() {}, stop_propagation() {} } as never)
+    tab.menuKey({ key: 'tab' } as never, keys)
     expect(typed).toBe('/compact ')
     expect(tab.menu()).toEqual([])
+  })
+
+  test('completes an @path at the cursor from the listed files', () => {
+    tab.files = ['README.md', 'src/', 'src/main.ts', 'docs/my notes.md']
+    typed = 'read @mai and more'
+    cursor = 'read @mai'.length
+    expect(tab.menuRows().map((c) => c.label)).toEqual(['src/main.ts'])
+    tab.menuKey({ key: 'tab' } as never, keys)
+    expect(typed).toBe('read @src/main.ts and more')
+    expect(cursor).toBe('read @src/main.ts'.length)
+
+    typed = 'see @notes'
+    cursor = null
+    tab.submit(cx)
+    expect(typed).toBe('see @"docs/my notes.md" ')
+    expect(sent).toEqual([])
+  })
+
+  test('searches earlier prompts with ctrl-r', () => {
+    feed(
+      { type: 'message_start', message: { role: 'user', content: 'fix the login bug' } },
+      { type: 'message_start', message: { role: 'user', content: 'write tests' } },
+      { type: 'message_start', message: { role: 'user', content: 'fix lint' } },
+    )
+    tab.composerKey({ keystroke: 'ctrl-r', key: 'r' } as never, keys)
+    typed = 'fix'
+    expect(tab.menuRows().map((c) => c.label)).toEqual(['fix lint', 'fix the login bug'])
+    tab.menuKey({ key: 'down' } as never, keys)
+    tab.submit(cx)
+    expect(typed).toBe('fix the login bug')
+    expect(tab.searching).toBe(false)
+    expect(sent).toEqual([])
+  })
+})
+
+describe('prompt history', () => {
+  const press = (keystroke: string) => tab.composerKey({ keystroke, key: keystroke } as never, keys)
+
+  test('steps back through prompts and shell runs and returns to the draft', () => {
+    feed(
+      { type: 'message_start', message: { role: 'user', content: 'first' } },
+      { type: 'bash', id: 'b1', command: 'ls', excludeFromContext: true },
+      { type: 'message_start', message: { role: 'user', content: 'second' } },
+    )
+    typed = 'draft'
+    press('up')
+    expect(typed).toBe('second')
+    press('up')
+    expect(typed).toBe('!!ls')
+    press('up')
+    press('up')
+    expect(typed).toBe('first')
+    press('down')
+    press('down')
+    press('down')
+    expect(typed).toBe('draft')
+  })
+
+  test('leaves up and down to the cursor inside a multi-line prompt', () => {
+    feed({ type: 'message_start', message: { role: 'user', content: 'earlier' } })
+    typed = 'one\ntwo'
+    press('up')
+    expect(typed).toBe('one\ntwo')
+    cursor = 2
+    press('up')
+    expect(typed).toBe('earlier')
+  })
+})
+
+describe('shell runs', () => {
+  test('!cmd and !!cmd send bash, keeping !! out of context', () => {
+    for (const line of ['!ls -la', '!! git status', '!']) {
+      typed = line
+      tab.submit(cx)
+    }
+    expect(sent.map(({ id: _id, ...command }: Record<string, unknown>) => command)).toEqual([
+      { type: 'bash', command: 'ls -la' },
+      { type: 'bash', command: 'git status', excludeFromContext: true },
+      { type: 'prompt', message: '!' },
+    ])
+  })
+
+  test('stream into a row that ends with the response', () => {
+    feed(
+      { type: 'bash', id: 'b1', command: 'make' },
+      { type: 'bash_execution_update', delta: 'one\n' },
+      { type: 'bash_execution_update', delta: 'two\n' },
+    )
+    expect(tab.runningBash?.output).toBe('one\ntwo\n')
+    const data = { output: 'one\ntwo\n', exitCode: 2, cancelled: false, truncated: false }
+    feed({ type: 'response', command: 'bash', id: 'b1', success: true, data })
+    expect(tab.runningBash).toBeNull()
+    expect(tab.items).toEqual([
+      { kind: 'bash', id: 'b1', command: 'make', excluded: false, output: 'one\ntwo\n', done: true, result: data },
+    ])
+  })
+
+  test('come back from the stored transcript', () => {
+    const stored = { command: 'pwd', output: '/tmp\n', exitCode: 0, cancelled: false, truncated: false }
+    feed({
+      type: 'response',
+      command: 'get_messages',
+      success: true,
+      data: { messages: [{ role: 'bashExecution', excludeFromContext: true, ...stored }] },
+    })
+    expect(tab.items).toMatchObject([{ kind: 'bash', command: 'pwd', excluded: true, output: '/tmp\n', done: true }])
+  })
+})
+
+describe('images', () => {
+  const image = { type: 'image', data: 'aGk=', mimeType: 'image/png' } as const
+
+  test('go with the next prompt, even one without text', () => {
+    tab.attachments = [{ name: 'shot.png', image }]
+    tab.submit(cx)
+    typed = 'and this'
+    tab.submit(cx)
+    expect(sent).toEqual([
+      { type: 'prompt', message: '', images: [image] },
+      { type: 'prompt', message: 'and this' },
+    ])
+  })
+
+  test('show as a count on the prompt that carried them', () => {
+    feed({ type: 'message_start', message: { role: 'user', content: [{ type: 'text', text: 'look' }, image] } })
+    expect(tab.items).toEqual([{ kind: 'user', text: 'look', images: 1 }])
   })
 })
 

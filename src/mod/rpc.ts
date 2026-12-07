@@ -96,7 +96,17 @@ export type StoredMessage =
       )[]
     }
   | { role: 'toolResult'; toolCallId: string; content: Content; isError?: boolean }
-  | { role: 'custom' | 'bashExecution' }
+  | ({ role: 'bashExecution'; excludeFromContext?: boolean } & BashResult & { command: string })
+  | { role: 'custom' }
+
+// A `bash` command's outcome; exitCode is absent when the run was cancelled.
+export interface BashResult {
+  output: string
+  exitCode?: number
+  cancelled: boolean
+  truncated: boolean
+  fullOutputPath?: string
+}
 
 export type AssistantEvent =
   | { type: 'text_start' | 'thinking_start'; contentIndex: number }
@@ -136,6 +146,12 @@ export type Event =
       statusMessage: string
     }
   | { type: 'agent_start' | 'agent_end' }
+  // The bridge echoes what this tab sent, so a shell run's row starts from its own command, live or replayed.
+  | Extract<Command, { type: 'bash' }>
+  // Untagged in practice, whatever rpc.md says: omo runs one shell command at a time.
+  | { type: 'bash_execution_update'; delta: string }
+  | { type: 'response'; command: 'bash'; id: string; success: true; data: BashResult }
+  | { type: 'response'; command: 'bash'; id: string; success: false; error?: string }
   | { type: 'session_info_changed'; name?: string }
   | { type: 'extension_ui_response'; id: string; uiRequestId?: string }
   | { type: 'extension_ui_progress'; id: string; answers?: QuestionAnswers; comment?: string }
@@ -208,6 +224,7 @@ export type Event =
         | 'set_model'
         | 'set_thinking_level'
         | 'set_fast_mode'
+        | 'abort_bash'
       success: boolean
       error?: string
     }
@@ -350,6 +367,8 @@ export interface SessionStats {
   contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null }
 }
 
+export type Image = { type: 'image'; data: string; mimeType: string }
+
 export type AnswerResponse =
   | { value: string }
   | { confirmed: boolean }
@@ -357,13 +376,14 @@ export type AnswerResponse =
   | { answers: QuestionAnswers; comment?: string }
 
 export type Command =
-  | { type: 'prompt' | 'steer' | 'follow_up'; message: string }
+  | { type: 'prompt' | 'steer' | 'follow_up'; message: string; images?: Image[] }
   | { type: 'clear_queue'; id: string; abortWillFollow?: boolean }
   | { type: 'dequeue_message'; queuedId: string; expectedRevision: number }
   | { type: 'edit_queued_message'; id: string; queuedId: string; text: string; expectedRevision: number }
   | { type: 'set_steering_mode' | 'set_follow_up_mode'; mode: QueueMode }
-  | { type: 'abort' | 'new_session' | 'reload' | 'abort_compaction' | 'abort_retry' }
+  | { type: 'abort' | 'new_session' | 'reload' | 'abort_compaction' | 'abort_retry' | 'abort_bash' }
   | { type: 'set_auto_compaction'; enabled: boolean }
+  | { type: 'bash'; id: string; command: string; excludeFromContext?: boolean }
   | {
       type:
         | 'get_messages'
