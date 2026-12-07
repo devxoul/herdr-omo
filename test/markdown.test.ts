@@ -3,25 +3,32 @@ import { describe, expect, test } from 'bun:test'
 import { markdownBlocks } from '../src/mod/markdown'
 
 describe('markdownBlocks', () => {
-  test('draws headings, quotes, lists and rules, and leaves the rest to Markdown', () => {
+  test('splits headings, paragraphs, tables, quotes, lists and rules', () => {
     const source = [
-      '## The **plan** for `x`',
-      'Some *text* here.',
+      '## The **plan**',
+      'Some *text*',
+      'goes on.',
+      '',
+      'Next paragraph.',
       '| a | b |',
+      '|---|---|',
       '',
       '> quoted',
       '> more',
       '- one',
       '  still one',
       '  - nested',
+      '',
       '2. two',
       '---',
       'after',
     ].join('\n')
 
     expect(markdownBlocks(source)).toEqual([
-      { type: 'heading', level: 2, text: 'The plan for x' },
-      { type: 'markdown', text: 'Some *text* here.\n| a | b |\n' },
+      { type: 'heading', level: 2, text: 'The **plan**' },
+      { type: 'paragraph', text: 'Some *text*\ngoes on.' },
+      { type: 'paragraph', text: 'Next paragraph.' },
+      { type: 'table', text: '| a | b |\n|---|---|' },
       { type: 'quote', text: 'quoted\nmore' },
       {
         type: 'list',
@@ -32,17 +39,17 @@ describe('markdownBlocks', () => {
         ],
       },
       { type: 'rule' },
-      { type: 'markdown', text: 'after' },
+      { type: 'paragraph', text: 'after' },
     ])
   })
 
   test('keeps code blocks whole, even an unclosed one still streaming in', () => {
-    const source = ['```sh', '# not a heading', '- not a list', '```', '# heading', '~~~', '> open'].join('\n')
+    const source = ['```sh', '', '# not a heading', '- not a list', '```', '# heading', '~~~', '> open'].join('\n')
 
     expect(markdownBlocks(source)).toEqual([
-      { type: 'markdown', text: '```sh\n# not a heading\n- not a list\n```' },
+      { type: 'code', lang: 'sh', text: '\n# not a heading\n- not a list' },
       { type: 'heading', level: 1, text: 'heading' },
-      { type: 'markdown', text: '~~~\n> open' },
+      { type: 'code', lang: '', text: '> open' },
     ])
   })
 })

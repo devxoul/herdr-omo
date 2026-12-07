@@ -27,6 +27,8 @@ import {
   theme,
 } from 'herdr'
 
+import { inlineRuns, wrapRuns } from './inline'
+import type { Run, Widths } from './inline'
 import { markdownBlocks } from './markdown'
 import { textOf, THEME_STATUS } from './rpc'
 import type {
@@ -67,6 +69,9 @@ type Theme = Record<string, `#${string}`>
 let font = { family: 'JetBrains Mono', size: 14 }
 // The rendering view's selection handler, set per render like `font`, for the TextViews that render builds.
 let onSelect = (_view: string, _selection: TextViewSelection | null) => {}
+// The rendering view's measurements, set per render like `font`: each prose block's width by id, and the font's
+// character widths once measured.
+let measured: { widths: Map<string, number>; chars: Widths | null } = { widths: new Map(), chars: null }
 
 type Block = { type: 'text' | 'thinking'; text: string }
 type Tool = {
@@ -123,6 +128,9 @@ export default class OmoTab extends View {
   // The transcript text selected last, by TextView id. Clicking the transcript hands the keyboard to the input, so cmd-c
   // reaches the input rather than the TextView; the composer copies this instead.
   selection: { view: string; text: string } | null = null
+  proseWidths = new Map<string, number>()
+  chars: (Widths & { font: string }) | null = null
+  hoveredReply: number | null = null
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -683,6 +691,8 @@ export default class OmoTab extends View {
     const t = textColors(theme() as Theme, this.omoTheme)
     font = terminalFont()
     onSelect = (view, selection) => this.select(view, selection)
+    const fontKey = `${font.family} ${font.size}`
+    measured = { widths: this.proseWidths, chars: this.chars?.font === fontKey ? this.chars : null }
     const rows = this.rows(t)
     this.trackScroll()
     if (this.pinned) {
@@ -715,7 +725,8 @@ export default class OmoTab extends View {
                 .track_scroll(this.scroll)
                 .children(rows),
             )
-            .when(this.unread(), (el) => el.child(this.newMessages(t))),
+            .when(this.unread(), (el) => el.child(this.newMessages(t)))
+            .when(!measured.chars, (el) => el.child(this.measureChars(fontKey))),
         )
         .child(
           column()
@@ -728,6 +739,33 @@ export default class OmoTab extends View {
             .child(this.footer(t)),
         )
     )
+  }
+
+  // Wide characters come from fallback fonts at their own widths, so each kind is measured in the font as drawn.
+  measureChars(fontKey: string) {
+    const sample = { narrow: '0', hangul: '한', wide: '中' } as const
+    const found: Partial<Widths> = {}
+    return div()
+      .absolute()
+      .top(0)
+      .left(0)
+      .opacity(0)
+      .children(
+        (Object.keys(sample) as (keyof Widths)[]).map((kind) =>
+          div()
+            .id(`omo-measure-${kind}`)
+            .absolute()
+            .whitespace_nowrap()
+            .child(sample[kind].repeat(40))
+            .on_size_change((size, cx) => {
+              found[kind] = size.width / 40
+              if (found.narrow && found.hangul && found.wide) {
+                this.chars = { ...(found as Widths), font: fontKey }
+                cx.notify()
+              }
+            }),
+        ),
+      )
   }
 
   newMessages(t: Theme) {
@@ -824,7 +862,37 @@ export default class OmoTab extends View {
           if (block.type === 'thinking') return [this.thinking(t, block, `think-${i}-${b}`)]
           return [markdown(t, `md-${i}-${b}`, block.text)]
         })
-        return blocks.length ? v_flex().gap(10).min_w_0().children(blocks) : null
+        if (!blocks.length) return null
+        const text = item.blocks.flatMap((block) =>
+          block?.type === 'text' && block.text.trim() ? [block.text.trim()] : [],
+        )
+        return v_flex()
+          .id(`reply-${i}`)
+          .gap(10)
+          .min_w_0()
+          .on_hover((hovered, cx) => {
+            if (hovered) this.hoveredReply = i
+            else if (this.hoveredReply === i) this.hoveredReply = null
+            cx.notify()
+          })
+          .children(blocks)
+          .when(text.length > 0, (el) =>
+            el.child(
+              h_flex()
+                .h(20)
+                .child(
+                  div()
+                    .id(`reply-${i}-copy`)
+                    .when(this.hoveredReply !== i, (el) => el.opacity(0))
+                    .text_size(sized(11.5))
+                    .text_color(t.dim)
+                    .cursor_pointer()
+                    .hover((s) => s.text_color(t.muted))
+                    .on_click((_e, cx) => cx.write_to_clipboard(text.join('\n\n')))
+                    .child('Copy'),
+                ),
+            ),
+          )
       }
       case 'error':
         return h_flex()
@@ -1307,6 +1375,14 @@ function textColors(t: Theme, omo: OmoTheme | null): Theme {
     md_quote_border: pick('mdQuoteBorder', t.border),
     md_list_bullet: pick('mdListBullet', t.accent),
     md_hr: pick('mdHr', t.border),
+    md_quote: pick('mdQuote', t.muted),
+    md_code: pick('mdCode', t.accent),
+    md_code_block: pick('mdCodeBlock', t.foreground),
+    md_code_block_border: pick('mdCodeBlockBorder', t.border),
+    md_link: pick('mdLink', t.accent),
+    // Without these the TUI leaves emphasis in the color around it.
+    ...(palette?.mdBold === undefined ? {} : { md_bold: pick('mdBold', t.foreground) }),
+    ...(palette?.mdItalic === undefined ? {} : { md_italic: pick('mdItalic', t.foreground) }),
     success: pick('success', t.ansi2),
     error: pick('error', t.blocked),
   }
@@ -1319,31 +1395,44 @@ function isLight(color: `#${string}`): boolean {
 
 const HEADING_SIZES = [20, 17, 15, 13.5, 13, 13]
 
-// Markdown with the structure drawn in omo's markdown colors (markdown.ts); the rest stays selectable TextView text.
+// Markdown laid out in omo's markdown colors (markdown.ts, inline.ts). Tables stay selectable TextView text.
 function markdown(t: Theme, id: string, source: string) {
-  const text = (key: string, md: string) => selectable(`${id}-${key}`, TextView.markdown(`${id}-${key}`, md))
   return v_flex()
     .gap(10)
     .min_w_0()
     .children(
       markdownBlocks(source).map((block, k) => {
+        const key = `${id}-${k}`
         switch (block.type) {
-          case 'markdown':
-            return text(`${k}`, block.text)
+          case 'paragraph':
+            return prose(t, key, block.text, t.foreground)
+          case 'table':
+            return selectable(key, TextView.markdown(key, block.text))
+          case 'code':
+            return v_flex()
+              .px(12)
+              .py(8)
+              .rounded(8)
+              .bg(t.canvas)
+              .border(1)
+              .border_color(t.md_code_block_border)
+              .child(prose(t, key, block.text, t.md_code_block, { code: true }))
           case 'heading':
             return div()
               .pt(block.level <= 2 ? 6 : 2)
-              .font_semibold()
               .text_size(sized(HEADING_SIZES[block.level - 1]!))
-              .text_color(t.md_heading)
-              .whitespace_normal()
-              .child(block.text)
+              .child(
+                prose(t, key, block.text, t.md_heading, {
+                  bold: true,
+                  scale: sized(HEADING_SIZES[block.level - 1]!) / font.size,
+                }),
+              )
           case 'quote':
             return div()
               .pl(12)
               .border_l(2)
               .border_color(t.md_quote_border)
-              .child(text(`${k}`, block.text))
+              .child(prose(t, key, block.text, t.md_quote))
           case 'list':
             return v_flex()
               .gap(4)
@@ -1358,7 +1447,7 @@ function markdown(t: Theme, id: string, source: string) {
                       div()
                         .flex_1()
                         .min_w_0()
-                        .child(text(`${k}-${n}`, item.text)),
+                        .child(prose(t, `${key}-${n}`, item.text, t.foreground)),
                     ),
                 ),
               )
@@ -1366,6 +1455,75 @@ function markdown(t: Theme, id: string, source: string) {
             return div().h(1).my(4).bg(t.md_hr)
         }
       }),
+    )
+}
+
+// Text laid out in lines this tab wraps itself (inline.ts) at the width its block was given last frame, so each run can
+// have its color. Before the first measurement it shows wrapped plainly for a frame. Code keeps its lines and markup.
+function prose(
+  t: Theme,
+  id: string,
+  text: string,
+  color: `#${string}`,
+  style: { code?: boolean; bold?: boolean; scale?: number } = {},
+) {
+  const width = measured.widths.get(id)
+  const chars = measured.chars
+  const runs = style.code
+    ? text.split('\n').map((line) => [{ text: line.replace(/\t/g, '    ') }])
+    : text.split(/(?: {2,}|\\)\n/).map((segment) => inlineRuns(segment.replace(/\s*\n\s*/g, ' ')))
+  const box = v_flex()
+    .id(id)
+    .w_full()
+    .min_w_0()
+    .on_size_change((size, cx) => {
+      if (Math.abs((measured.widths.get(id) ?? -1) - size.width) < 0.5) return
+      measured.widths.set(id, size.width)
+      cx.notify()
+    })
+  if (!width || !chars)
+    return box.child(
+      div()
+        .whitespace_normal()
+        .text_color(color)
+        .child(runs.map((line) => line.map((run) => run.text).join('')).join('\n')),
+    )
+  // Characters were measured at the body size; bigger text (headings) takes proportionally more room.
+  const lines = runs.flatMap((line) => wrapRuns(line, (width - 1) / (style.scale ?? 1), chars))
+  return box.children(
+    lines.map((line) =>
+      h_flex()
+        .whitespace_nowrap()
+        .overflow_hidden()
+        .children(line.length ? line.map((run) => runElement(t, run, color, style.bold)) : [div().child('\u00a0')]),
+    ),
+  )
+}
+
+function runElement(t: Theme, run: Run, color: `#${string}`, bold = false) {
+  const tint = run.url
+    ? t.md_link
+    : run.code
+      ? t.md_code
+      : run.bold && t.md_bold
+        ? t.md_bold
+        : run.italic && t.md_italic
+          ? t.md_italic
+          : color
+  return div()
+    .flex_none()
+    .text_color(tint ?? color)
+    .child(run.text)
+    .when(bold || Boolean(run.bold), (el) => el.font_weight(700))
+    .when(Boolean(run.italic), (el) => el.italic())
+    .when(Boolean(run.strike), (el) => el.line_through())
+    .when(Boolean(run.url), (el) =>
+      el
+        .underline()
+        .cursor_pointer()
+        .on_mouse_up('left', (_e, cx) => {
+          if (/^https?:\/\//.test(run.url!)) cx.open_url(run.url!)
+        }),
     )
 }
 
