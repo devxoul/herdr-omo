@@ -195,6 +195,62 @@ describe('stored history', () => {
   })
 })
 
+describe('following the transcript', () => {
+  let offset: number
+  let content: number
+  const scrollTo = (y: number) => {
+    offset = y
+    tab.trackScroll()
+  }
+  beforeEach(() => {
+    offset = 0
+    content = 2000
+    tab.scroll = {
+      offset: () => ({ x: 0, y: offset }),
+      viewport_size: () => ({ width: 800, height: 400 }),
+      content_size: () => ({ width: 800, height: content }),
+    } as never
+  })
+
+  test('stops once the reader scrolls up, however little', () => {
+    scrollTo(1600)
+    expect(tab.pinned).toBe(true)
+
+    scrollTo(1590)
+    content = 2400
+    scrollTo(1590)
+    expect(tab.pinned).toBe(false)
+  })
+
+  test('flags messages that arrive while the reader is up in the history', () => {
+    scrollTo(1600)
+    scrollTo(900)
+    feed({ type: 'message_start', message: { role: 'user', content: 'hi' } })
+    expect(tab.unread()).toBe(true)
+  })
+
+  test('resumes once the reader is back at the end', () => {
+    scrollTo(1600)
+    scrollTo(900)
+    scrollTo(1600)
+    expect(tab.pinned).toBe(true)
+  })
+
+  test('keeps following when shrinking content pulls the offset back', () => {
+    scrollTo(1600)
+    content = 1960
+    scrollTo(1560)
+    expect(tab.pinned).toBe(true)
+  })
+
+  test('jumps to the latest message on click', () => {
+    scrollTo(1600)
+    scrollTo(900)
+    tab.jumpToLatest(cx)
+    expect(tab.pinned).toBe(true)
+  })
+})
+
 describe('command menu', () => {
   test('lists names starting with the query before names containing it', () => {
     tab.commands = [

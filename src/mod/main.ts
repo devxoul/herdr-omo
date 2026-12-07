@@ -79,7 +79,11 @@ export default class OmoTab extends View {
   expanded = new Set<string>()
   socket: Socket | null = null
   scroll!: ScrollHandle
-  sticking = false
+  // Whether the transcript follows new output: until the reader scrolls up, and again once they are back at the end.
+  pinned = true
+  lastOffset = 0
+  // How many items the reader has seen at the bottom; any past it arrived while they were up in the history.
+  seen = 0
   input!: TextareaState
   inputFocused = false
   switching = false
@@ -131,6 +135,7 @@ export default class OmoTab extends View {
     cx.timer.after(600, focusIfShown)
     cx.timer.every(200, (cx) => {
       this.followPaneFocus(cx)
+      this.scrolled(cx)
       this.syncTabName()
     })
     cx.spawn(async () => {
@@ -275,7 +280,6 @@ export default class OmoTab extends View {
         } catch {}
       }
       pending = bytes.slice(start)
-      this.follow()
       cx.notify()
     }
   }
@@ -473,6 +477,7 @@ export default class OmoTab extends View {
     const picked = this.menu()[this.menuAt]
     if (picked && invocation(picked) !== message) return this.complete(picked, cx)
     this.input.set_value('')
+    this.pinned = true
     if (this.ask?.method === 'input') this.answer({ value: message }, cx)
     else if (!this.runBuiltin(message)) this.send({ type: this.busy ? 'steer' : 'prompt', message })
     cx.notify()
@@ -547,11 +552,32 @@ export default class OmoTab extends View {
     cx.notify()
   }
 
-  // Decided before the new rows render (is the reader at the bottom?), applied in render once they exist.
-  follow() {
+  // Read from the last layout, before new rows land. Growing content never moves the offset back, so a smaller one away
+  // from the end means the reader scrolled up; shrinking content clamps it back but leaves it at the end.
+  trackScroll() {
     const offset = this.scroll.offset().y
-    const atEnd = offset + this.scroll.viewport_size().height >= this.scroll.content_size().height - 80
-    if (atEnd || offset === 0) this.sticking = true
+    if (this.atEnd()) this.pinned = true
+    else if (offset < this.lastOffset) this.pinned = false
+    this.lastOffset = offset
+  }
+
+  atEnd() {
+    return this.scroll.offset().y + this.scroll.viewport_size().height >= this.scroll.content_size().height - 2
+  }
+
+  unread() {
+    return this.items.length > this.seen
+  }
+
+  jumpToLatest(cx: Context) {
+    this.pinned = true
+    cx.notify()
+  }
+
+  // Scrolling back down by hand reads what came in meanwhile. Checked on a tick, not on the wheel: the handle reports
+  // the last layout's position, so a wheel event would still see where it scrolled from.
+  scrolled(cx: Context) {
+    if (this.unread() && this.atEnd()) cx.notify()
   }
 
   toggle(id: string, cx: Context) {
@@ -563,9 +589,10 @@ export default class OmoTab extends View {
   render() {
     const t = theme() as Theme
     const rows = this.rows(t)
-    if (this.sticking) {
+    this.trackScroll()
+    if (this.pinned) {
       this.scroll.scroll_to_item(rows.length - 1)
-      this.sticking = false
+      this.seen = this.items.length
     }
     return (
       v_flex()
@@ -579,7 +606,20 @@ export default class OmoTab extends View {
         // On release, so it lands after Herdr's own handling of the press and after a click or text selection ends.
         .on_mouse_up('left', () => this.input.focus())
         .child(
-          v_flex().id('omo-transcript').flex_1().min_h_0().overflow_y_scroll().track_scroll(this.scroll).children(rows),
+          v_flex()
+            .relative()
+            .flex_1()
+            .min_h_0()
+            .child(
+              v_flex()
+                .id('omo-transcript')
+                .flex_1()
+                .min_h_0()
+                .overflow_y_scroll()
+                .track_scroll(this.scroll)
+                .children(rows),
+            )
+            .when(this.unread(), (el) => el.child(this.newMessages(t))),
         )
         .child(
           column()
@@ -592,6 +632,33 @@ export default class OmoTab extends View {
             .child(this.footer(t)),
         )
     )
+  }
+
+  newMessages(t: Theme) {
+    return h_flex()
+      .absolute()
+      .bottom(12)
+      .left(0)
+      .right(0)
+      .justify_center()
+      .child(
+        h_flex()
+          .id('omo-new-messages')
+          .h(28)
+          .px(12)
+          .gap(6)
+          .items_center()
+          .rounded_full()
+          .bg(t.accent)
+          .text_color(t.accent_foreground)
+          .text_size(12)
+          .font_medium()
+          .shadow_md()
+          .cursor_pointer()
+          .hover((s) => s.opacity(0.85))
+          .on_click((_e, cx) => this.jumpToLatest(cx))
+          .child('↓ New messages'),
+      )
   }
 
   // One row per transcript entry, except that consecutive tool calls share one card.
