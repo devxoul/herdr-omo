@@ -165,7 +165,7 @@ function words(runs: Run[]): Run[][] {
   return words
 }
 
-function charWidth(char: string, widths: Widths): number {
+export function charWidth(char: string, widths: Widths): number {
   const code = char.codePointAt(0)!
   if (/\p{M}|\u200d|[\ufe00-\ufe0f]/u.test(char)) return 0
   if ((code >= 0x1100 && code <= 0x11ff) || (code >= 0x3130 && code <= 0x318f) || (code >= 0xac00 && code <= 0xd7a3))

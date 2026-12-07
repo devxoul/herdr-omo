@@ -42,6 +42,8 @@ import type {
   SlashCommand,
   StoredMessage,
 } from './rpc'
+import { columnAt, lineRange, ordered, selectedText, sliceRuns, wordAt } from './selection'
+import type { Line, Pos } from './selection'
 
 const RECOMMENDED = /\s*\(recommended\)\s*/i
 // Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
@@ -69,9 +71,17 @@ type Theme = Record<string, `#${string}`>
 let font = { family: 'JetBrains Mono', size: 14 }
 // The rendering view's selection handler, set per render like `font`, for the TextViews that render builds.
 let onSelect = (_view: string, _selection: TextViewSelection | null) => {}
-// The rendering view's measurements, set per render like `font`: each prose block's width by id, and the font's
-// character widths once measured.
-let measured: { widths: Map<string, number>; chars: Widths | null } = { widths: new Map(), chars: null }
+// The rendering view's prose layout, set per render like `font`: each prose block's size by id, the font's character
+// widths once measured, and the lines laid out per block. A block is numbered by its transcript row and its place in
+// it (row * 1000 + n), so rows left out of a render (OmoTab.rows) don't renumber the others' selection positions.
+let measured: {
+  view: OmoTab | null
+  sizes: Map<string, { width: number; height: number }>
+  chars: Widths | null
+  blocks: Map<number, Line[]>
+  row: number
+  local: number
+} = { view: null, sizes: new Map(), chars: null, blocks: new Map(), row: 0, local: 0 }
 
 type Block = { type: 'text' | 'thinking'; text: string }
 type Tool = {
@@ -128,7 +138,21 @@ export default class OmoTab extends View {
   // The transcript text selected last, by TextView id. Clicking the transcript hands the keyboard to the input, so cmd-c
   // reaches the input rather than the TextView; the composer copies this instead.
   selection: { view: string; text: string } | null = null
-  proseWidths = new Map<string, number>()
+  proseSizes = new Map<string, { width: number; height: number }>()
+  // The selection in the tab's own prose (selection.ts), as dragged: where it started and where the pointer is.
+  proseSelection: { anchor: Pos; focus: Pos } | null = null
+  dragging = false
+  // Where the last press on prose was, so the press reaching the whole tab can tell it from a press elsewhere.
+  prosePress: { x: number; y: number } | null = null
+  proseBlocks = new Map<number, Line[]>()
+  // Each transcript row's height in logical px, and the width and scroll offset they were laid out at (rows).
+  rowHeights = new Map<string, number>()
+  rowsWidth = 0
+  rowsOffset = 0
+  proseLayouts = new Map<
+    string,
+    { text: string; runs: Run[][]; lines: { maxWidth: number; chars: Widths; lines: Line[] } | null }
+  >()
   chars: (Widths & { font: string }) | null = null
   hoveredReply: number | null = null
 
@@ -207,8 +231,47 @@ export default class OmoTab extends View {
   }
 
   select(view: string, selection: TextViewSelection | null) {
-    if (selection) this.selection = { view, text: selection.text }
-    else if (this.selection?.view === view) this.selection = null
+    if (selection) {
+      this.selection = { view, text: selection.text }
+      this.proseSelection = null
+    } else if (this.selection?.view === view) this.selection = null
+  }
+
+  pressProse(block: number, pos: Pos, clicks: number, position: { x: number; y: number }, cx: Context) {
+    this.prosePress = position
+    const runs = this.proseBlocks.get(block)?.[pos.line]?.runs ?? []
+    if (clicks >= 2) {
+      const [from, to] = clicks === 2 ? wordAt(runs, pos.col) : [0, Array.from(runs.map((r) => r.text).join('')).length]
+      this.selectProse({ ...pos, col: from }, { ...pos, col: to })
+    } else {
+      this.selectProse(pos, pos)
+      this.dragging = true
+    }
+    cx.notify()
+  }
+
+  dragProse(focus: Pos, cx: Context) {
+    if (!this.proseSelection) return
+    const { anchor, focus: last } = this.proseSelection
+    if (last.block === focus.block && last.line === focus.line && last.col === focus.col) return
+    this.selectProse(anchor, focus)
+    cx.notify()
+  }
+
+  selectProse(anchor: Pos, focus: Pos) {
+    this.proseSelection = { anchor, focus }
+    const [start, end] = ordered(anchor, focus)
+    const text = selectedText(this.proseBlocks, start, end)
+    if (text) this.selection = { view: 'omo-prose', text }
+    else if (this.selection?.view === 'omo-prose') this.selection = null
+  }
+
+  // A press anywhere else in the tab drops the prose selection.
+  pressTab(position: { x: number; y: number }) {
+    const onProse = this.prosePress?.x === position.x && this.prosePress.y === position.y
+    if (onProse || !this.proseSelection) return
+    this.proseSelection = null
+    if (this.selection?.view === 'omo-prose') this.selection = null
   }
 
   // Runs what keys.json binds to the chord, as Herdr would: `mod:omo` over `global`, an app command (`name`, or
@@ -302,6 +365,10 @@ export default class OmoTab extends View {
     this.sessionName = null
     this.extensionTitle = null
     this.selection = null
+    this.proseSelection = null
+    this.proseLayouts.clear()
+    this.proseBlocks.clear()
+    this.rowHeights.clear()
     this.clearRunning()
   }
 
@@ -679,6 +746,8 @@ export default class OmoTab extends View {
   // the last layout's position, so a wheel event would still see where it scrolled from.
   scrolled(cx: Context) {
     if (this.unread() && this.atEnd()) cx.notify()
+    // Rows a screen past the view are left out (rows); a scroll that ran on without a render brings them back.
+    else if (Math.abs(this.scroll.offset().y - this.rowsOffset) > this.scroll.viewport_size().height / 2) cx.notify()
   }
 
   toggle(id: string, cx: Context) {
@@ -692,7 +761,14 @@ export default class OmoTab extends View {
     font = terminalFont()
     onSelect = (view, selection) => this.select(view, selection)
     const fontKey = `${font.family} ${font.size}`
-    measured = { widths: this.proseWidths, chars: this.chars?.font === fontKey ? this.chars : null }
+    measured = {
+      view: this,
+      sizes: this.proseSizes,
+      chars: this.chars?.font === fontKey ? this.chars : null,
+      blocks: this.proseBlocks,
+      row: 0,
+      local: 0,
+    }
     const rows = this.rows(t)
     this.trackScroll()
     if (this.pinned) {
@@ -710,6 +786,8 @@ export default class OmoTab extends View {
         .line_height(1.55)
         // A click anywhere in the GUI (not just on the input) gives the input the keyboard, as a terminal pane would.
         // On release, so it lands after Herdr's own handling of the press and after a click or text selection ends.
+        .on_mouse_down('left', (e) => this.pressTab(e.position))
+        .on_window_mouse_up('left', () => (this.dragging = false))
         .on_mouse_up('left', () => this.input.focus())
         .child(
           v_flex()
@@ -723,6 +801,7 @@ export default class OmoTab extends View {
                 .min_h_0()
                 .overflow_y_scroll()
                 .track_scroll(this.scroll)
+                .on_scroll_wheel((_e, cx) => cx.notify())
                 .children(rows),
             )
             .when(this.unread(), (el) => el.child(this.newMessages(t)))
@@ -799,26 +878,58 @@ export default class OmoTab extends View {
   rows(t: Theme): Element[] {
     if (!this.items.length) return [this.empty(t)]
     const rows: Element[] = []
+    // Only rows within a screen of the view are built; the rest keep their measured height as an empty spacer, so the
+    // scroll position holds. A width change remeasures every row. Offsets are logical px, sizes window px.
+    const zoom = (settings().zoom as number | undefined) ?? 1
+    const offset = this.scroll.offset().y
+    const viewport = this.scroll.viewport_size()
+    if (Math.abs(viewport.width - this.rowsWidth) >= 0.5) this.rowHeights.clear()
+    this.rowsWidth = viewport.width
+    this.rowsOffset = offset
+    let y = 0
+    const place = (key: string, build: () => NativeElement | null) => {
+      const height = this.rowHeights.get(key)
+      if (height !== undefined && (y + height < offset - viewport.height || y > offset + 2 * viewport.height)) {
+        rows.push(div().h(height))
+        y += height
+        return
+      }
+      measured.row = rows.length
+      measured.local = 0
+      for (const block of this.proseBlocks.keys())
+        if (Math.floor(block / 1000) === rows.length) this.proseBlocks.delete(block)
+      const row = build()
+      if (!row) return
+      rows.push(row.id(key).on_size_change((size) => this.rowHeights.set(key, size.height / zoom)))
+      y += height ?? 0
+    }
     let tools: Tool[] = []
+    let toolsAt = 0
     const flush = () => {
-      if (tools.length)
-        rows.push(
+      const group = tools
+      if (group.length)
+        place(`row-tools-${toolsAt}`, () =>
           column()
             .pt(12)
-            .child(this.toolGroup(t, tools, rows.length)),
+            .child(this.toolGroup(t, group, toolsAt)),
         )
       tools = []
     }
     this.items.forEach((item, i) => {
-      if (item.kind === 'tool') return tools.push(item)
+      if (item.kind === 'tool') {
+        if (!tools.length) toolsAt = i
+        return tools.push(item)
+      }
       flush()
-      const row = this.item(t, item, i)
-      if (row)
-        rows.push(
+      place(`row-${i}`, () => {
+        const row = this.item(t, item, i)
+        return (
+          row &&
           column()
             .pt(i === 0 ? 24 : 16)
-            .child(row),
+            .child(row)
         )
+      })
     })
     flush()
     if (this.busy && !this.ask && !this.streamingText()) rows.push(column().pt(14).child(working(t)))
@@ -1467,21 +1578,30 @@ function prose(
   color: `#${string}`,
   style: { code?: boolean; bold?: boolean; scale?: number } = {},
 ) {
-  const width = measured.widths.get(id)
-  const chars = measured.chars
-  const runs = style.code
-    ? text.split('\n').map((line) => [{ text: line.replace(/\t/g, '    ') }])
-    : text.split(/(?: {2,}|\\)\n/).map((segment) => inlineRuns(segment.replace(/\s*\n\s*/g, ' ')))
+  const { view, sizes, chars, blocks } = measured
+  const size = sizes.get(id)
+  // Mods run interpreted and render often (each streamed delta, hover, drag step), so a block is parsed and wrapped again
+  // only when its text, width or font changes.
+  const scale = style.scale ?? 1
+  let layout = view?.proseLayouts.get(id)
+  if (layout?.text !== text) {
+    const runs = style.code
+      ? text.split('\n').map((line) => [{ text: line.replace(/\t/g, '    ') }])
+      : text.split(/(?: {2,}|\\)\n/).map((segment) => inlineRuns(segment.replace(/\s*\n\s*/g, ' ')))
+    layout = { text, runs, lines: null }
+    view?.proseLayouts.set(id, layout)
+  }
+  const runs = layout.runs
   const box = v_flex()
     .id(id)
     .w_full()
     .min_w_0()
-    .on_size_change((size, cx) => {
-      if (Math.abs((measured.widths.get(id) ?? -1) - size.width) < 0.5) return
-      measured.widths.set(id, size.width)
-      cx.notify()
+    .on_size_change((next, cx) => {
+      const widthChanged = Math.abs((sizes.get(id)?.width ?? -1) - next.width) >= 0.5
+      sizes.set(id, next)
+      if (widthChanged) cx.notify()
     })
-  if (!width || !chars)
+  if (!size || !chars || !view)
     return box.child(
       div()
         .whitespace_normal()
@@ -1489,15 +1609,56 @@ function prose(
         .child(runs.map((line) => line.map((run) => run.text).join('')).join('\n')),
     )
   // Characters were measured at the body size; bigger text (headings) takes proportionally more room.
-  const lines = runs.flatMap((line) => wrapRuns(line, (width - 1) / (style.scale ?? 1), chars))
-  return box.children(
-    lines.map((line) =>
-      h_flex()
-        .whitespace_nowrap()
-        .overflow_hidden()
-        .children(line.length ? line.map((run) => runElement(t, run, color, style.bold)) : [div().child('\u00a0')]),
-    ),
-  )
+  const maxWidth = (size.width - 1) / scale
+  if (layout.lines?.maxWidth !== maxWidth || layout.lines.chars !== chars)
+    layout.lines = {
+      maxWidth,
+      chars,
+      lines: runs.flatMap((line) =>
+        wrapRuns(line, maxWidth, chars).map((wrapped, n) => ({ runs: wrapped, hard: n === 0 })),
+      ),
+    }
+  const lines = layout.lines.lines
+  const block = measured.row * 1000 + measured.local++
+  blocks.set(block, lines)
+  const at = (x: number, y: number): Pos => {
+    const line = Math.max(0, Math.min(lines.length - 1, Math.floor((y / size.height) * lines.length)))
+    return { block, line, col: columnAt(lines[line]!.runs, x / scale, chars) }
+  }
+  const selection = view.proseSelection && ordered(view.proseSelection.anchor, view.proseSelection.focus)
+  return box
+    .cursor_text()
+    .on_mouse_down('left', (e, cx) => {
+      if (e.local_position)
+        view.pressProse(block, at(e.local_position.x, e.local_position.y), e.click_count, e.position, cx)
+    })
+    .on_mouse_move((e, cx) => {
+      if (!view.dragging) return
+      if (e.pressed_button !== 'left') view.dragging = false
+      else view.dragProse(at(e.local_position.x, e.local_position.y), cx)
+    })
+    .children(
+      lines.map((line, n) => {
+        const range =
+          selection &&
+          lineRange(selection[0], selection[1], block, n, Array.from(line.runs.map((run) => run.text).join('')).length)
+        const parts = range ? sliceRuns(line.runs, range[0], range[1]) : { before: line.runs, selected: [], after: [] }
+        const draw = (run: Run, selected: boolean) =>
+          runElement(t, run, color, style.bold).when(selected, (el) => el.bg(t.selection))
+        return h_flex()
+          .whitespace_nowrap()
+          .overflow_hidden()
+          .children(
+            line.runs.length
+              ? [
+                  ...parts.before.map((run) => draw(run, false)),
+                  ...parts.selected.map((run) => draw(run, true)),
+                  ...parts.after.map((run) => draw(run, false)),
+                ]
+              : [div().child('\u00a0')],
+          )
+      }),
+    )
 }
 
 function runElement(t: Theme, run: Run, color: `#${string}`, bold = false) {
@@ -1522,7 +1683,8 @@ function runElement(t: Theme, run: Run, color: `#${string}`, bold = false) {
         .underline()
         .cursor_pointer()
         .on_mouse_up('left', (_e, cx) => {
-          if (/^https?:\/\//.test(run.url!)) cx.open_url(run.url!)
+          const selecting = measured.view?.selection?.view === 'omo-prose'
+          if (!selecting && /^https?:\/\//.test(run.url!)) cx.open_url(run.url!)
         }),
     )
 }
