@@ -41,6 +41,21 @@ describe('bridge', () => {
     second.close()
   })
 
+  test('relays a request to fill the composer without replaying it', async () => {
+    const { port } = await startBridge([])
+    const first = await connect(port)
+    first.send({ type: 'fill', method: 'set_editor_text', text: 'draft' })
+    first.send({ type: 'after' })
+    await first.next((l) => l.includes('"type":"echo"') && l.includes('"after"'))
+    expect(first.lines.some((l) => l.includes('"type":"echo"') && l.includes('set_editor_text'))).toBe(true)
+
+    const second = await connect(port)
+    await second.next((l) => l.includes('"type":"echo"') && l.includes('"after"'))
+    expect(second.lines.some((l) => l.includes('"type":"echo"') && l.includes('set_editor_text'))).toBe(false)
+    first.close()
+    second.close()
+  })
+
   test.each([
     ['the last message is the prompt', [{ role: 'user', content: 'hi' }]],
     ['the last message is a tool result', [{ role: 'toolResult', toolCallId: 't1', content: 'ok' }]],

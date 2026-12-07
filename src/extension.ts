@@ -4,6 +4,7 @@
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
 import { join } from 'node:path'
 
+import { xterm } from './mod/ansi'
 import { THEME_STATUS } from './mod/rpc'
 import type { Palette } from './mod/rpc'
 import { TUI_DIR } from './paths'
@@ -84,13 +85,4 @@ async function sendTheme(ctx: OmoContext) {
     join(getPackageDir(), 'dist/modes/interactive/theme', `${name}.json`)
   const [light, dark = light] = setting.split('/') as [string, string?]
   ctx.ui.setStatus(THEME_STATUS, JSON.stringify({ light: themePalette(file(light)), dark: themePalette(file(dark)) }))
-}
-
-// The xterm 256-color palette above the 16 ANSI colors: a 6x6x6 cube, then 24 grays.
-function xterm(index: number): string {
-  const hex = (...channels: number[]) => `#${channels.map((c) => c.toString(16).padStart(2, '0')).join('')}`
-  if (index >= 232) return hex(...Array(3).fill(8 + (index - 232) * 10))
-  const level = (c: number) => (c ? 55 + c * 40 : 0)
-  const n = index - 16
-  return hex(level(Math.floor(n / 36)), level(Math.floor(n / 6) % 6), level(n % 6))
 }

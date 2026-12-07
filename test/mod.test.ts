@@ -145,9 +145,14 @@ describe('streamed events', () => {
     expect(tab.omoTheme).toEqual(theme)
   })
 
-  test('show notifications as notices', () => {
-    feed({ type: 'extension_ui_request', id: 'n1', method: 'notify', message: 'Saved' })
-    expect(tab.items).toEqual([{ kind: 'notice', text: 'Saved' }])
+  test.each([
+    [undefined, 'notice'],
+    ['info', 'notice'],
+    ['warning', 'warning'],
+    ['error', 'error'],
+  ])('show a %s notification as a %s', (notifyType, kind) => {
+    feed({ type: 'extension_ui_request', id: 'n1', method: 'notify', message: 'Saved', notifyType })
+    expect(tab.items).toEqual([{ kind, text: 'Saved' }] as never)
   })
 
   test('explain commands that only work in the TUI', () => {
@@ -256,6 +261,65 @@ describe('model and thinking level', () => {
     feed({ type: 'response', command: 'get_available_models', success: true, data: { models: [opus] } })
     expect(typed).toBe('draft')
     expect(tab.pickerRows()).toEqual([])
+  })
+})
+
+describe('extension UI', () => {
+  const request = (method: string, fields: object) => ({ type: 'extension_ui_request', id: method, method, ...fields })
+
+  test('keep statuses by key until cleared, apart from the theme', () => {
+    feed(
+      request('setStatus', { statusKey: 'goal', statusText: 'goal: ship' }),
+      request('setStatus', { statusKey: 'memory', statusText: 'mem' }),
+      request('setStatus', { statusKey: 'herdr-omo.theme', statusText: '{}' }),
+      request('setStatus', { statusKey: 'memory' }),
+    )
+    expect([...tab.statuses]).toEqual([['goal', 'goal: ship']])
+  })
+
+  test('keep widgets by key with their placement and choices until cleared', () => {
+    const actions = [{ label: 'Start fresh', command: '/handoff' }]
+    feed(
+      request('setWidget', { widgetKey: 'todo', widgetLines: ['a', 'b'] }),
+      request('setWidget', {
+        widgetKey: 'hint',
+        widgetLines: ['big'],
+        widgetPlacement: 'belowEditor',
+        widgetActions: actions,
+      }),
+      request('setWidget', { widgetKey: 'gone', widgetLines: ['x'] }),
+      request('setWidget', { widgetKey: 'gone' }),
+    )
+    expect([...tab.widgets]).toEqual([
+      ['todo', { lines: ['a', 'b'], below: false, actions: [] }],
+      ['hint', { lines: ['big'], below: true, actions }],
+    ])
+  })
+
+  test("send a widget's choice as a prompt", () => {
+    tab.pickWidgetAction('/handoff', cx)
+    expect(sent).toEqual([{ type: 'prompt', message: '/handoff' }])
+  })
+
+  test('track the subagent cost until cleared', () => {
+    feed(request('setSubagentCost', { costUsd: 1.27 }))
+    expect(tab.subagentCost).toBe(1.27)
+    feed(request('setSubagentCost', {}))
+    expect(tab.subagentCost).toBeNull()
+  })
+
+  test('fill the composer', () => {
+    feed(request('set_editor_text', { text: 'draft' }))
+    expect(typed).toBe('draft')
+  })
+
+  test('take background jobs from their extension event', () => {
+    const job = { id: 'bash_1', kind: 'bash', state: 'live', updatedAtMs: 1, view: { title: 'render', blocks: [] } }
+    feed(
+      { type: 'extension_event', name: 'job_widget_state', data: { v: 1, sessionId: 's', jobs: [job] } },
+      { type: 'extension_event', name: 'job_widget_state', data: { v: 2, sessionId: 's', jobs: [] } },
+    )
+    expect(tab.jobs.shown(Date.now())).toEqual({ jobs: [job as never], more: 0 })
   })
 })
 

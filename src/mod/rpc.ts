@@ -16,11 +16,23 @@ export type UiRequest = { type: 'extension_ui_request'; id: string; toolCallId?:
   | { method: 'select'; title: string; options: string[] }
   | { method: 'confirm'; title: string; message: string }
   | { method: 'input'; title: string; placeholder?: string }
-  | { method: 'notify'; message: string }
+  | { method: 'notify'; message: string; notifyType?: 'info' | 'warning' | 'error' }
   | { method: 'setTitle'; title: string }
   | { method: 'setStatus'; statusKey: string; statusText?: string }
-  | { method: 'setWidget' | 'set_editor_text' | 'editor' | 'custom_unsupported' }
+  | {
+      method: 'setWidget'
+      widgetKey: string
+      widgetLines?: string[]
+      widgetPlacement?: 'aboveEditor' | 'belowEditor'
+      widgetActions?: WidgetAction[]
+    }
+  | { method: 'setSubagentCost'; costUsd?: number }
+  | { method: 'set_editor_text'; text: string }
+  | { method: 'editor' | 'custom_unsupported' }
 )
+
+// A choice a widget offers; picking it sends `command` as a prompt, as if typed.
+export type WidgetAction = { label: string; command: string }
 
 // The status herdr-omo's extension sets in the tab's omo: the colors of omo's TUI theme, as JSON `OmoTheme`.
 export const THEME_STATUS = 'herdr-omo.theme'
@@ -157,6 +169,8 @@ export type Event =
   | { type: 'model_changed'; model: Model; thinkingLevel: ThinkingLevel }
   | { type: 'thinking_level_changed'; level: ThinkingLevel }
   | { type: 'service_tier_changed'; fastMode: boolean }
+  // Sent only because the bridge advertises `extension_events`; the tab reads `job_widget_state` (jobs.ts).
+  | { type: 'extension_event'; name: string; data?: unknown }
   | UiRequest
 
 // omo's list of what a prompt can invoke: extension commands (`/goal`) and skills (`$skill:name`).

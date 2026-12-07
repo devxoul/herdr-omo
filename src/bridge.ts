@@ -19,9 +19,10 @@ const pending = new Map<Socket<undefined>, string>()
 
 const omoBin = Bun.which('omo') ?? `${home}/.bun/bin/omo`
 // Titled like an interactive session, which omo does only for interactive launches unless asked.
+// Background job widgets reach RPC clients only as extension events, which a client has to ask for.
 const omo = Bun.spawn([omoBin, '--mode', 'rpc', '--auto-title-sessions', '--session-id', key], {
   cwd,
-  env: { ...process.env, OMO_TAB_BRIDGE: '1' },
+  env: { ...process.env, OMO_TAB_BRIDGE: '1', OMO_RPC_CLIENT_CAPABILITIES: 'extension_events' },
   stdin: 'pipe',
   stdout: 'pipe',
   stderr: 'inherit',
@@ -78,7 +79,9 @@ for await (const chunk of omo.stdout) {
     buffer = buffer.slice(newline + 1)
     // Per-hook progress ticks run into the hundreds per turn and the tab never shows them.
     if (!line || line.startsWith('{"type":"tool_hook_status"')) continue
-    record(line)
+    // Filling the composer is a one-off act: replayed to a reconnecting tab, it would overwrite what was typed since.
+    if (line.includes('"method":"set_editor_text"')) broadcast(line)
+    else record(line)
     if (line.startsWith('{"id":"history"')) resumeIfInterrupted(line)
   }
 }
@@ -116,6 +119,10 @@ function releaseState() {
 
 function record(line: string) {
   history.push(line)
+  broadcast(line)
+}
+
+function broadcast(line: string) {
   for (const socket of pending.keys()) send(socket, `${line}\n`)
 }
 

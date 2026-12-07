@@ -27,8 +27,12 @@ import {
   theme,
 } from 'herdr'
 
+import { jobArea, statusLine, widgetBlock } from './extension-ui'
+import type { Widget } from './extension-ui'
 import { glyphOf, inlineRuns, wrapRuns } from './inline'
 import type { Measure, Run } from './inline'
+import { JobWidgets } from './jobs'
+import type { JobState } from './jobs'
 import { markdownBlocks } from './markdown'
 import type { MarkdownBlock } from './markdown'
 import { findModel, matchLevels, matchModels, pickerOf } from './models'
@@ -110,7 +114,7 @@ type Tool = {
   result?: string
 }
 type Item =
-  | { kind: 'user' | 'error' | 'notice'; text: string }
+  | { kind: 'user' | 'error' | 'warning' | 'notice'; text: string }
   | { kind: 'assistant'; blocks: (Block | undefined)[] }
   | Tool
 // A line of the menu over the composer: a command to complete, or a model or thinking level to pick.
@@ -164,6 +168,12 @@ export default class OmoTab extends View {
   hookTitle: string | null = null
   runningHooks = new Map<string, string>()
   omoTheme: OmoTheme | null = null
+  // What extensions show around the composer (extension-ui.ts), by their keys.
+  statuses = new Map<string, string>()
+  widgets = new Map<string, Widget>()
+  subagentCost: number | null = null
+  jobs = new JobWidgets()
+  jobsExpiry: number | null = null
   // The transcript text selected last, by TextView id. Clicking the transcript hands the keyboard to the input, so cmd-c
   // reaches the input rather than the TextView; the composer copies this instead.
   selection: { view: string; text: string } | null = null
@@ -242,6 +252,7 @@ export default class OmoTab extends View {
       this.followPaneFocus(cx)
       this.scrolled(cx)
       this.syncTabName()
+      if (this.jobsExpiry !== null && Date.now() >= this.jobsExpiry) cx.notify()
     })
     cx.spawn(async (cx) => {
       for (;;) {
@@ -450,6 +461,11 @@ export default class OmoTab extends View {
         const port = await this.bridgePort()
         this.socket = await net.connect('127.0.0.1', port)
         this.reset()
+        // The bridge replays every status and widget it relayed; a bridge started anew relays none of the old ones.
+        this.statuses.clear()
+        this.widgets.clear()
+        this.subagentCost = null
+        this.jobs = new JobWidgets()
         this.connection = 'connected'
         this.send({ type: 'get_commands', id: 'commands' })
         this.send({ type: 'get_state', id: 'state' })
@@ -612,10 +628,32 @@ export default class OmoTab extends View {
         ) {
           this.ask = msg
           this.picked = {}
-        } else if (msg.method === 'notify') this.items.push({ kind: 'notice', text: msg.message })
-        else if (msg.method === 'setTitle') this.extensionTitle = msg.title || null
+        } else if (msg.method === 'notify') {
+          const kind = msg.notifyType === 'error' ? 'error' : msg.notifyType === 'warning' ? 'warning' : 'notice'
+          this.items.push({ kind, text: msg.message })
+        } else if (msg.method === 'setTitle') this.extensionTitle = msg.title || null
         else if (msg.method === 'setStatus' && msg.statusKey === THEME_STATUS)
           this.omoTheme = msg.statusText ? (JSON.parse(msg.statusText) as OmoTheme) : null
+        else if (msg.method === 'setStatus') {
+          if (msg.statusText === undefined) this.statuses.delete(msg.statusKey)
+          else this.statuses.set(msg.statusKey, msg.statusText)
+        } else if (msg.method === 'setWidget') {
+          if (!msg.widgetLines) this.widgets.delete(msg.widgetKey)
+          else
+            this.widgets.set(msg.widgetKey, {
+              lines: msg.widgetLines,
+              below: msg.widgetPlacement === 'belowEditor',
+              actions: msg.widgetActions ?? [],
+            })
+        } else if (msg.method === 'setSubagentCost') this.subagentCost = msg.costUsd ?? null
+        else if (msg.method === 'set_editor_text') {
+          this.input.set_value(msg.text)
+          this.input.set_selected_range({ start: msg.text.length, end: msg.text.length })
+        }
+        break
+      case 'extension_event':
+        if (msg.name === 'job_widget_state' && (msg.data as JobState | undefined)?.v === 1)
+          this.jobs.update(msg.data as JobState, Date.now())
         break
       // The bridge replays what this tab sent too, so an answered question stays answered after a reload.
       case 'extension_ui_response':
@@ -799,7 +837,18 @@ export default class OmoTab extends View {
     this.input.set_value('')
     this.pinned = true
     if (this.ask?.method === 'input') this.answer({ value: message }, cx)
-    else if (!this.runBuiltin(message)) this.send({ type: this.busy ? 'steer' : 'prompt', message })
+    else this.prompt(message)
+    cx.notify()
+  }
+
+  // What the person sends: typed, or a choice a widget offers.
+  prompt(message: string) {
+    if (!this.runBuiltin(message)) this.send({ type: this.busy ? 'steer' : 'prompt', message })
+  }
+
+  pickWidgetAction(command: string, cx: Context) {
+    this.pinned = true
+    this.prompt(command)
     cx.notify()
   }
 
@@ -1009,6 +1058,13 @@ export default class OmoTab extends View {
     }
     this.look = `${fontKey}|${this.glyphs.ready ? this.glyphs.version : ''}|${JSON.stringify(t)}`
     const rows = this.rows(t)
+    const now = Date.now()
+    const jobs = this.jobs.shown(now)
+    this.jobsExpiry = this.jobs.expiry(now)
+    const widgets = (below: boolean) =>
+      [...this.widgets]
+        .filter(([, widget]) => widget.below === below)
+        .map(([key, widget]) => widgetBlock(t, key, widget, sized, (command, cx) => this.pickWidgetAction(command, cx)))
     this.trackScroll()
     if (this.pinned) {
       this.scroll.scroll_to_item(rows.length - 1)
@@ -1053,8 +1109,12 @@ export default class OmoTab extends View {
             .pb(14)
             .gap(8)
             .when(this.ask, (el) => el.child(this.question(t, this.ask!)))
+            .children(widgets(false))
+            .when(jobs, (el) => el.child(jobArea(t, jobs!, sized)))
             .child(this.composer(t))
-            .child(this.footer(t)),
+            .children(widgets(true))
+            .child(this.footer(t))
+            .when(this.statuses.size > 0, (el) => el.child(statusLine(t, this.statuses, sized))),
         )
     )
   }
@@ -1277,21 +1337,24 @@ export default class OmoTab extends View {
               .child(plain(`user-${i}`, item.text)),
           )
       case 'error':
+      case 'warning': {
+        const color = item.kind === 'error' ? t.error : t.warning
         return h_flex()
           .gap(8)
           .px(12)
           .py(9)
           .rounded(10)
-          .bg(tint(t.error))
+          .bg(tint(color))
           .border(1)
-          .border_color(tint(t.error, '55'))
-          .child(div().flex_none().text_color(t.error).child('!'))
+          .border_color(tint(color, '55'))
+          .child(div().flex_none().text_color(color).child('!'))
           .child(
             div()
               .flex_1()
               .min_w_0()
-              .child(plain(`error-${i}`, item.text)),
+              .child(plain(`${item.kind}-${i}`, item.text)),
           )
+      }
       case 'notice':
         return div()
           .text_color(t.dim)
@@ -1608,6 +1671,14 @@ export default class OmoTab extends View {
       .text_color(t.dim)
       .child(div().min_w_0().truncate().child(this.cwd.replace(home(), '~')))
       .when(this.model, (el) => el.child(div().child('·')).child(this.modelControls(t)))
+      .when(this.subagentCost !== null, (el) =>
+        el.child(div().child('·')).child(
+          div()
+            .flex_none()
+            .text_color(t.success)
+            .child(`+$${this.subagentCost!.toFixed(3)} subagents`),
+        ),
+      )
       .child(div().flex_1())
       .when(this.shell, (el) =>
         el.child(button(t, 'omo-to-shell', 'Back to shell', 'small', (_e, cx) => this.leave('shell', cx))),
