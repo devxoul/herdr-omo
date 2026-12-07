@@ -42,6 +42,16 @@ export type OmoTheme = { light?: Palette; dark?: Palette }
 
 export type Ask = Extract<UiRequest, { method: 'question' | 'select' | 'confirm' | 'input' }>
 
+// A steer or follow-up omo holds until the running turn can take it, in the order it was sent.
+export interface QueuedInput {
+  queuedId: string
+  text: string
+  mode: 'steer' | 'followUp'
+  revision: number
+}
+
+export type QueueMode = 'all' | 'one-at-a-time'
+
 interface Message {
   role: string
   content?: Content
@@ -121,7 +131,15 @@ export type Event =
       type: 'response'
       command: 'get_state'
       success: true
-      data: { sessionName?: string; model: Model | null; thinkingLevel: ThinkingLevel; fastMode?: boolean }
+      data: {
+        sessionName?: string
+        model: Model | null
+        thinkingLevel: ThinkingLevel
+        fastMode?: boolean
+        ordered?: QueuedInput[]
+        steeringMode?: QueueMode
+        followUpMode?: QueueMode
+      }
     }
   | { type: 'response'; command: 'get_available_models'; success: true; data: { models: Model[] } }
   | { type: 'response'; command: 'get_available_thinking_levels'; success: true; data: { levels: ThinkingLevel[] } }
@@ -132,11 +150,24 @@ export type Event =
       data: { model: Model; thinkingLevel: ThinkingLevel } | null
     }
   | { type: 'response'; command: 'cycle_thinking_level'; success: true; data: { level: ThinkingLevel } | null }
+  | { type: 'queue_update'; ordered: QueuedInput[] }
+  | { type: 'response'; command: 'clear_queue'; id?: string; success: true; data: { ordered: QueuedInput[] } }
+  | {
+      type: 'response'
+      command: 'edit_queued_message'
+      id?: string
+      success: true
+      data: { status: 'edited' | 'already_delivered' | 'not_found' | 'conflict' }
+    }
   | {
       type: 'response'
       command:
         | 'prompt'
         | 'steer'
+        | 'follow_up'
+        | 'dequeue_message'
+        | 'set_steering_mode'
+        | 'set_follow_up_mode'
         | 'abort'
         | 'extension_ui_response'
         | 'resume_session'
@@ -161,6 +192,8 @@ export type Event =
         | 'get_available_thinking_levels'
         | 'cycle_model'
         | 'cycle_thinking_level'
+        | 'clear_queue'
+        | 'edit_queued_message'
       success: false
       error?: string
     }
@@ -275,7 +308,11 @@ export type AnswerResponse =
   | { answers: Record<string, { selected: string[] }> }
 
 export type Command =
-  | { type: 'prompt' | 'steer'; message: string }
+  | { type: 'prompt' | 'steer' | 'follow_up'; message: string }
+  | { type: 'clear_queue'; id: string; abortWillFollow?: boolean }
+  | { type: 'dequeue_message'; queuedId: string; expectedRevision: number }
+  | { type: 'edit_queued_message'; id: string; queuedId: string; text: string; expectedRevision: number }
+  | { type: 'set_steering_mode' | 'set_follow_up_mode'; mode: QueueMode }
   | { type: 'abort' | 'new_session' | 'reload' }
   | {
       type:

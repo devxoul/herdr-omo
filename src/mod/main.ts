@@ -36,6 +36,7 @@ import type { JobState } from './jobs'
 import { markdownBlocks } from './markdown'
 import type { MarkdownBlock } from './markdown'
 import { findModel, matchLevels, matchModels, pickerOf } from './models'
+import { queuePanel } from './queue'
 import { textOf, THEME_STATUS } from './rpc'
 import type {
   AnswerResponse,
@@ -45,6 +46,8 @@ import type {
   Event,
   Model,
   OmoTheme,
+  QueuedInput,
+  QueueMode,
   SessionStats,
   SlashCommand,
   StoredMessage,
@@ -83,6 +86,11 @@ const MODEL_KEYS: Record<string, string> = {
 }
 // The provider whose models fast mode (the priority service tier) applies to; omo refuses it for any other.
 const FAST_PROVIDER = 'chatgpt-subscription'
+// omo's TUI chords for its message queue (app.message.followUp, app.message.dequeue). The textarea binds neither.
+const QUEUE_KEYS = [
+  { keystroke: 'alt-enter', action: 'omo_follow_up', context: 'OmoComposer > Input' },
+  { keystroke: 'alt-up', action: 'omo_dequeue', context: 'OmoComposer > Input' },
+]
 
 // theme() resolves every name to a hex color but is typed as plain strings.
 export type Theme = Record<string, `#${string}`>
@@ -210,6 +218,15 @@ export default class OmoTab extends View {
   // Each text block's markdown blocks (markdown.ts), kept until its text changes.
   markdownCache = new Map<string, { text: string; blocks: MarkdownBlock[] }>()
   panel = new SettingsPanel((command) => this.send(command))
+  queued: QueuedInput[] = []
+  steeringMode: QueueMode = 'one-at-a-time'
+  followUpMode: QueueMode = 'one-at-a-time'
+  // The queued message the composer is editing, and the draft it set aside to do so.
+  editing: { input: QueuedInput; draft: string } | null = null
+  // Ids of this copy's own clear_queue and edit_queued_message requests: the bridge replays every answer to a
+  // reconnecting copy, and only the copy that asked puts the text back in its editor, once.
+  requests = new Map<string, string>()
+  requestCount = 0
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -235,6 +252,7 @@ export default class OmoTab extends View {
       })
     if (checking()) return
     this.panel.init()
+    cx.bind_keys(QUEUE_KEYS)
     // Opened by homo in place of a shell: the shell's pane goes the moment this view exists, in-process, so the two
     // never show side by side. A parked shell has no pane, so a reloaded copy leaves it be.
     if (this.shell && panes().some((p) => p.terminal === this.shell)) run('terminal.park', { terminal: this.shell })
@@ -506,6 +524,8 @@ export default class OmoTab extends View {
     this.toRetain.clear()
     this.proseBlocks.clear()
     this.rowHeights.clear()
+    this.queued = []
+    this.editing = null
     this.clearRunning()
   }
 
@@ -678,6 +698,9 @@ export default class OmoTab extends View {
       case 'service_tier_changed':
         this.fastMode = msg.fastMode
         break
+      case 'queue_update':
+        this.setQueue(msg.ordered)
+        break
       case 'response':
         if (msg.command === 'get_messages' && msg.success) this.loadMessages(msg.data.messages)
         else if (msg.command === 'get_commands' && msg.success) this.commands = msg.data.commands
@@ -685,6 +708,9 @@ export default class OmoTab extends View {
           this.sessionName = msg.data.sessionName ?? null
           if (msg.data.model) this.setModel(msg.data.model, msg.data.thinkingLevel)
           this.fastMode = msg.data.fastMode ?? false
+          if (msg.data.ordered) this.setQueue(msg.data.ordered)
+          this.steeringMode = msg.data.steeringMode ?? this.steeringMode
+          this.followUpMode = msg.data.followUpMode ?? this.followUpMode
         } else if (msg.command === 'get_available_models' && msg.success) this.models = msg.data.models
         else if (msg.command === 'get_available_thinking_levels' && msg.success) this.thinkingLevels = msg.data.levels
         else if (msg.command === 'cycle_model' && msg.success) {
@@ -697,6 +723,17 @@ export default class OmoTab extends View {
         } else if (msg.command === 'cycle_thinking_level' && msg.success) {
           if (msg.data) this.thinkingLevel = msg.data.level
           else this.items.push({ kind: 'notice', text: 'Current model does not support thinking.' })
+        } else if (msg.command === 'clear_queue' && msg.success) {
+          if (this.takeRequest(msg.id) !== undefined) this.toEditor(msg.data.ordered.map((q) => q.text))
+        } else if (msg.command === 'edit_queued_message' && msg.success) {
+          const text = this.takeRequest(msg.id)
+          if (text !== undefined && msg.data.status !== 'edited') {
+            this.toEditor([text])
+            this.items.push({
+              kind: 'notice',
+              text: 'That queued message was already sent; your edit is back in the editor.',
+            })
+          }
         } else if (msg.command === 'get_session_stats' && msg.success)
           this.items.push({ kind: 'notice', text: describeStats(msg.data) })
         else if (msg.command === 'new_session' && msg.success) this.send({ type: 'get_messages', id: 'history' })
@@ -832,7 +869,8 @@ export default class OmoTab extends View {
     void this.socket?.write(`${JSON.stringify(command)}\n`)
   }
 
-  submit(cx: Context) {
+  // Enter steers a busy omo; Alt+Enter (followUp) queues the message until omo has finished. Idle, both prompt.
+  submit(cx: Context, followUp = false) {
     const message = this.input.value().trim()
     if (!message || !this.socket) return
     const option = this.pickerRows()[this.menuAt]
@@ -843,19 +881,110 @@ export default class OmoTab extends View {
     if (!pickerOf(`${message} `)) this.draft = null
     this.input.set_value('')
     this.pinned = true
-    if (this.ask?.method === 'input') this.answer({ value: message }, cx)
-    else this.prompt(message)
+    if (this.editing) {
+      const { input, draft } = this.editing
+      const id = this.request(message)
+      this.send({
+        type: 'edit_queued_message',
+        id,
+        queuedId: input.queuedId,
+        text: message,
+        expectedRevision: input.revision,
+      })
+      this.input.set_value(draft)
+      this.editing = null
+    } else if (this.ask?.method === 'input') this.answer({ value: message }, cx)
+    else this.prompt(message, followUp)
     cx.notify()
   }
 
   // What the person sends: typed, or a choice a widget offers.
-  prompt(message: string) {
-    if (!this.runBuiltin(message)) this.send({ type: this.busy ? 'steer' : 'prompt', message })
+  prompt(message: string, followUp = false) {
+    if (!this.runBuiltin(message))
+      this.send({ type: this.busy ? (followUp ? 'follow_up' : 'steer') : 'prompt', message })
   }
 
   pickWidgetAction(command: string, cx: Context) {
     this.pinned = true
     this.prompt(command)
+    cx.notify()
+  }
+
+  // A queued message omo has since taken, or one removed, can no longer be edited; the edit stays in the composer,
+  // ahead of the draft it set aside.
+  setQueue(ordered: QueuedInput[]) {
+    this.queued = ordered
+    const editing = this.editing
+    if (!editing || ordered.some((q) => q.queuedId === editing.input.queuedId)) return
+    this.editing = null
+    this.input.set_value([this.input.value(), editing.draft].filter((s) => s.trim()).join('\n\n'))
+  }
+
+  request(text = ''): string {
+    const id = `queue-${++this.requestCount}`
+    this.requests.set(id, text)
+    return id
+  }
+
+  takeRequest(id: string | undefined): string | undefined {
+    const text = id === undefined ? undefined : this.requests.get(id)
+    if (id !== undefined) this.requests.delete(id)
+    return text
+  }
+
+  // Queued text goes back ahead of whatever is in the composer, as omo's TUI restores it.
+  toEditor(texts: string[]) {
+    if (!texts.length) return
+    const text = [...texts, this.input.value()].filter((s) => s.trim()).join('\n\n')
+    this.input.set_value(text)
+    this.input.set_selected_range({ start: text.length, end: text.length })
+  }
+
+  // Takes every queued message back into the composer (omo's Alt+Up); with `stopping`, before a Stop, as Escape does.
+  restoreQueue(cx: Context, stopping = false) {
+    if (this.editing) this.cancelEdit(cx)
+    if (!this.queued.length && !stopping) return
+    this.send({ type: 'clear_queue', id: this.request(), ...(stopping ? { abortWillFollow: true } : {}) })
+    cx.notify()
+  }
+
+  stop(cx: Context) {
+    this.restoreQueue(cx, true)
+    this.send({ type: 'abort' })
+    cx.notify()
+  }
+
+  editQueued(input: QueuedInput, cx: Context) {
+    const draft = this.editing ? this.editing.draft : this.input.value()
+    this.editing = { input, draft }
+    this.input.set_value(input.text)
+    this.input.set_selected_range({ start: input.text.length, end: input.text.length })
+    this.input.focus()
+    cx.notify()
+  }
+
+  cancelEdit(cx: Context) {
+    if (!this.editing) return
+    this.input.set_value(this.editing.draft)
+    this.editing = null
+    cx.notify()
+  }
+
+  removeQueued(input: QueuedInput, cx: Context) {
+    if (this.editing?.input.queuedId === input.queuedId) this.cancelEdit(cx)
+    this.send({ type: 'dequeue_message', queuedId: input.queuedId, expectedRevision: input.revision })
+    cx.notify()
+  }
+
+  setQueueMode(kind: 'steer' | 'followUp', mode: QueueMode) {
+    if (kind === 'steer') this.steeringMode = mode
+    else this.followUpMode = mode
+    this.send({ type: kind === 'steer' ? 'set_steering_mode' : 'set_follow_up_mode', mode })
+  }
+
+  toggleQueueMode(kind: 'steer' | 'followUp', cx: Context) {
+    const current = kind === 'steer' ? this.steeringMode : this.followUpMode
+    this.setQueueMode(kind, current === 'all' ? 'one-at-a-time' : 'all')
     cx.notify()
   }
 
@@ -905,6 +1034,21 @@ export default class OmoTab extends View {
       case 'trust':
         this.panel.show('trust')
         return true
+      case 'steering-mode':
+      case 'follow-up-mode': {
+        const kind = name === 'steering-mode' ? 'steer' : 'followUp'
+        const current = kind === 'steer' ? this.steeringMode : this.followUpMode
+        const mode =
+          args === 'all' || args === 'one-at-a-time' ? args : args ? null : current === 'all' ? 'one-at-a-time' : 'all'
+        if (!mode) return false
+        this.setQueueMode(kind, mode)
+        const label = kind === 'steer' ? 'Steering' : 'Follow-up'
+        this.items.push({
+          kind: 'notice',
+          text: `${label} messages are now delivered ${mode === 'all' ? 'all at once' : 'one at a time'}.`,
+        })
+        return true
+      }
       default:
         return false
     }
@@ -1006,6 +1150,14 @@ export default class OmoTab extends View {
     else if (e.key === 'up') this.menuAt = (this.menuAt + items.length - 1) % items.length
     else if (e.key === 'tab') (items[this.menuAt] ?? items[0]!).pick(cx)
     else if (e.key === 'escape') this.menuDismissed = true
+    else return
+    cx.stop_propagation()
+    cx.notify()
+  }
+
+  composerKey(e: KeyEvent, cx: Context) {
+    if (this.picker || this.menuRows().length) return this.menuKey(e, cx)
+    if (e.keystroke === 'escape' && this.editing) this.cancelEdit(cx)
     else return
     cx.stop_propagation()
     cx.notify()
@@ -1126,6 +1278,7 @@ export default class OmoTab extends View {
             .children(widgets(false))
             .when(jobs, (el) => el.child(jobArea(t, jobs!, sized)))
             .when(this.panel.page, (el) => el.child(this.panel.render(t)))
+            .when(this.queued.length > 0, (el) => el.child(queuePanel(t, this.queueActions(), sized)))
             .child(this.composer(t))
             .children(widgets(true))
             .child(this.footer(t))
@@ -1574,6 +1727,20 @@ export default class OmoTab extends View {
     }
   }
 
+  queueActions() {
+    return {
+      queued: this.queued,
+      editing: this.editing?.input.queuedId ?? null,
+      steeringMode: this.steeringMode,
+      followUpMode: this.followUpMode,
+      edit: (input: QueuedInput, cx: Context) => this.editQueued(input, cx),
+      cancelEdit: (cx: Context) => this.cancelEdit(cx),
+      remove: (input: QueuedInput, cx: Context) => this.removeQueued(input, cx),
+      restore: (cx: Context) => this.restoreQueue(cx),
+      toggleMode: (kind: 'steer' | 'followUp', cx: Context) => this.toggleQueueMode(kind, cx),
+    }
+  }
+
   composer(t: Theme) {
     const items = this.menuRows()
     const composer = this.modelKeys.reduce(
@@ -1582,12 +1749,14 @@ export default class OmoTab extends View {
         (el, k) => el.on_action(keyAction(k), (_e, cx) => this.herdrKey(k, cx)),
         v_flex()
           .key_context('OmoComposer')
-          .on_action(keyAction(COPY), (_e, cx) => this.copy(cx)),
+          .on_action(keyAction(COPY), (_e, cx) => this.copy(cx))
+          .on_action('omo_follow_up', (_e, cx) => this.submit(cx, true))
+          .on_action('omo_dequeue', (_e, cx) => this.restoreQueue(cx)),
       ),
     )
     return composer
       .gap(6)
-      .on_key_down((e, cx) => this.menuKey(e, cx))
+      .on_key_down((e, cx) => this.composerKey(e, cx))
       .when(items.length > 0, (el) => el.child(this.commandMenu(t, items)))
       .child(this.inputBox(t))
   }
@@ -1711,12 +1880,7 @@ export default class OmoTab extends View {
         ),
       )
       .when(this.busy && this.socket, (el) =>
-        el.child(
-          button(t, 'omo-stop', 'Stop', 'small', (_e, cx) => {
-            this.send({ type: 'abort' })
-            cx.notify()
-          }),
-        ),
+        el.child(button(t, 'omo-stop', 'Stop', 'small', (_e, cx) => this.stop(cx))),
       )
       .child(
         h_flex()
@@ -2335,6 +2499,18 @@ const BUILTINS: SlashCommand[] = [
   { name: 'login', description: 'Sign in to a provider', source: 'extension', syntax: 'slash' },
   { name: 'logout', description: 'Sign out of a provider', source: 'extension', syntax: 'slash' },
   { name: 'trust', description: 'Trust or distrust this project folder', source: 'extension', syntax: 'slash' },
+  {
+    name: 'steering-mode',
+    description: 'Deliver steering messages all at once or one at a time (all | one-at-a-time)',
+    source: 'extension',
+    syntax: 'slash',
+  },
+  {
+    name: 'follow-up-mode',
+    description: 'Deliver follow-up messages all at once or one at a time (all | one-at-a-time)',
+    source: 'extension',
+    syntax: 'slash',
+  },
 ]
 
 function invocation(command: SlashCommand): string {

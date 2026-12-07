@@ -428,6 +428,111 @@ describe('settings panel', () => {
   })
 })
 
+describe('message queue', () => {
+  const steer = { queuedId: 'q_1', text: 'use the other file', mode: 'steer', revision: 1 } as const
+  const followUp = { queuedId: 'q_2', text: 'then summarize', mode: 'followUp', revision: 1 } as const
+  const cleared = (id: string) => ({
+    type: 'response',
+    command: 'clear_queue',
+    id,
+    success: true,
+    data: { ordered: [steer, followUp] },
+  })
+  beforeEach(() => {
+    tab.input = { ...tab.input, focus() {} } as never
+  })
+
+  test('follows the queue and its modes', () => {
+    const data = { ordered: [steer], steeringMode: 'all', followUpMode: 'one-at-a-time' }
+    feed({ type: 'response', command: 'get_state', success: true, data })
+    expect([tab.queued, tab.steeringMode]).toEqual([[steer], 'all'])
+
+    feed({ type: 'queue_update', steering: [], followUp: [followUp.text], ordered: [followUp] })
+    expect(tab.queued).toEqual([followUp])
+  })
+
+  test('restores queued messages ahead of the draft, once, only for the copy that asked', () => {
+    feed({ type: 'queue_update', ordered: [steer, followUp] })
+    typed = 'draft'
+    tab.restoreQueue(cx)
+    expect(sent).toEqual([{ type: 'clear_queue', id: 'queue-1' }])
+
+    feed(cleared('queue-1'), cleared('queue-1'), cleared('queue-9'))
+    expect(typed).toBe('use the other file\n\nthen summarize\n\ndraft')
+  })
+
+  test('stop takes the queue back before aborting, as Escape does in the TUI', () => {
+    tab.busy = true
+    feed({ type: 'queue_update', ordered: [steer, followUp] })
+    tab.stop(cx)
+    expect(sent).toEqual([{ type: 'clear_queue', id: 'queue-1', abortWillFollow: true }, { type: 'abort' }])
+
+    feed(cleared('queue-1'))
+    expect(typed).toBe('use the other file\n\nthen summarize')
+  })
+
+  test('edits a queued message in place and gives the draft back', () => {
+    feed({ type: 'queue_update', ordered: [steer] })
+    typed = 'draft'
+    tab.editQueued(steer, cx)
+    expect(typed).toBe('use the other file')
+
+    typed = 'use the staging file'
+    tab.submit(cx)
+    expect(sent).toEqual([
+      {
+        type: 'edit_queued_message',
+        id: 'queue-1',
+        queuedId: 'q_1',
+        text: 'use the staging file',
+        expectedRevision: 1,
+      },
+    ])
+    expect([typed, tab.editing]).toEqual(['draft', null])
+  })
+
+  test('puts an edit back in the editor when omo already took the message', () => {
+    feed({ type: 'queue_update', ordered: [steer] })
+    tab.editQueued(steer, cx)
+    typed = 'too late'
+    tab.submit(cx)
+    feed({
+      type: 'response',
+      command: 'edit_queued_message',
+      id: 'queue-1',
+      success: true,
+      data: { status: 'already_delivered' },
+    })
+    expect(typed).toBe('too late')
+  })
+
+  test('keeps the edit and the draft when omo takes the message mid-edit', () => {
+    feed({ type: 'queue_update', ordered: [steer] })
+    typed = 'draft'
+    tab.editQueued(steer, cx)
+    typed = 'half edited'
+    feed({ type: 'queue_update', ordered: [] })
+    expect([typed, tab.editing]).toEqual(['half edited\n\ndraft', null])
+  })
+
+  test('removes one queued message', () => {
+    tab.removeQueued(followUp, cx)
+    expect(sent).toEqual([{ type: 'dequeue_message', queuedId: 'q_2', expectedRevision: 1 }])
+  })
+
+  test.each([
+    ['/steering-mode all', { type: 'set_steering_mode', mode: 'all' }],
+    ['/follow-up-mode one-at-a-time', { type: 'set_follow_up_mode', mode: 'one-at-a-time' }],
+    ['/steering-mode', { type: 'set_steering_mode', mode: 'all' }],
+    ['/steering-mode sometimes', { type: 'prompt', message: '/steering-mode sometimes' }],
+  ])('%s', (message, expected) => {
+    tab.menuDismissed = true
+    typed = message
+    tab.submit(cx)
+    expect(sent).toEqual([expected as Command])
+  })
+})
+
 describe('stored history', () => {
   test('splits assistant messages around their tool calls', () => {
     const messages: StoredMessage[] = [
@@ -805,6 +910,18 @@ describe('submitting', () => {
     tab.submit(cx)
     expect(tab.panel.page).toBe(page as never)
     expect(sent).toEqual([request as Command])
+  })
+
+  test('queues a follow-up with alt-enter while busy, and prompts while idle', () => {
+    typed = 'later'
+    tab.submit(cx, true)
+    tab.busy = true
+    typed = 'after that'
+    tab.submit(cx, true)
+    expect(sent).toEqual([
+      { type: 'prompt', message: 'later' },
+      { type: 'follow_up', message: 'after that' },
+    ])
   })
 
   test('picks the highlighted command instead of sending a half-typed one', () => {
