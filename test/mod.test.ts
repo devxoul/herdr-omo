@@ -374,6 +374,26 @@ describe('tab name', () => {
     expect(tab.terminalTitle()).toBe('? Approach')
   })
 
+  test('puts tool hooks over tools and follows tool progress like the TUI', () => {
+    feed({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'make' } })
+    feed({ type: 'tool_execution_start', toolCallId: 'n1', toolName: 'read', parentToolCallId: 't1' })
+    expect(tab.terminalTitle()).toBe('OmO - Running bash: make')
+    const progress = { details: { progress: { startedAt: 0, activity: 'linking' } } }
+    feed({ type: 'tool_execution_update', toolCallId: 't1', toolName: 'bash', partialResult: progress })
+    expect(tab.terminalTitle()).toBe('OmO - Running bash: linking')
+
+    const hook = { type: 'tool_hook_status', hookRunId: 'h1', hookName: 'PreToolUse' } as const
+    feed({ ...hook, phase: 'start', statusMessage: 'checking\x1b[31m lint' })
+    expect(tab.terminalTitle()).toBe('OmO - PreToolUse: checking lint')
+    feed({ ...hook, phase: 'update', statusMessage: 'almost' })
+    expect(tab.terminalTitle()).toBe('OmO - PreToolUse: almost')
+    feed({ ...hook, phase: 'end', statusMessage: 'almost' })
+    expect(tab.terminalTitle()).toBe('OmO - Running bash: linking')
+
+    feed({ type: 'agent_end' })
+    expect(tab.terminalTitle()).toBe('OmO - project')
+  })
+
   test('names the tab it leads while the name is unset or its own', () => {
     tabList = [{ id: 'tb1', name: '1', named: false }]
     tab.syncTabName()

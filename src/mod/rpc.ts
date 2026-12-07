@@ -61,8 +61,34 @@ export type AssistantEvent =
 export type Event =
   | { type: 'message_start' | 'message_end'; message: Message }
   | { type: 'message_update'; assistantMessageEvent: AssistantEvent }
-  | { type: 'tool_execution_start'; toolCallId: string; toolName: string; args?: Record<string, unknown> }
-  | { type: 'tool_execution_end'; toolCallId: string; isError?: boolean; result?: { content?: Content } }
+  // parentToolCallId marks a call another tool made through ctx.executeTool().
+  | {
+      type: 'tool_execution_start'
+      toolCallId: string
+      toolName: string
+      args?: Record<string, unknown>
+      parentToolCallId?: string
+    }
+  | {
+      type: 'tool_execution_update'
+      toolCallId: string
+      toolName: string
+      partialResult?: { details?: { progress?: { activity?: unknown } } }
+    }
+  | {
+      type: 'tool_execution_end'
+      toolCallId: string
+      isError?: boolean
+      result?: { content?: Content }
+      parentToolCallId?: string
+    }
+  | {
+      type: 'tool_hook_status'
+      phase: 'start' | 'update' | 'end'
+      hookRunId: string
+      hookName: string
+      statusMessage: string
+    }
   | { type: 'agent_start' | 'agent_end' }
   | { type: 'session_info_changed'; name?: string }
   | { type: 'extension_ui_response'; id: string; uiRequestId?: string }

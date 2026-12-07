@@ -113,6 +113,8 @@ export default class OmoTab extends View {
   extensionTitle: string | null = null
   toolTitle: string | null = null
   runningTools = new Map<string, string>()
+  hookTitle: string | null = null
+  runningHooks = new Map<string, string>()
   omoTheme: OmoTheme | null = null
 
   init(_props: unknown, cx: AsyncContext) {
@@ -258,8 +260,15 @@ export default class OmoTab extends View {
     this.busy = false
     this.sessionName = null
     this.extensionTitle = null
+    this.clearRunning()
+  }
+
+  // omo's TUI drops tool and hook titles at each turn boundary, so one whose end never came does not linger.
+  clearRunning() {
     this.toolTitle = null
     this.runningTools = new Map()
+    this.hookTitle = null
+    this.runningHooks = new Map()
   }
 
   // `homo ensure` owns the bridge: it reuses a live one or starts one under herdr-core.
@@ -329,22 +338,43 @@ export default class OmoTab extends View {
         break
       case 'tool_execution_start':
         this.addTool(msg.toolCallId, msg.toolName, msg.args)
+        // A call another tool made runs inside its parent's row, and the TUI leaves the title to the parent.
+        if (msg.parentToolCallId) break
         this.toolTitle = toolLabel(msg.toolName, msg.args)
-        this.runningTools.set(msg.toolCallId, toolLabel(msg.toolName, msg.args))
+        this.runningTools.set(msg.toolCallId, this.toolTitle)
         break
+      case 'tool_execution_update': {
+        const activity = msg.partialResult?.details?.progress?.activity
+        if (!this.runningTools.has(msg.toolCallId) || typeof activity !== 'string' || !activity) break
+        this.toolTitle = toolLabel(msg.toolName, { command: activity })
+        this.runningTools.set(msg.toolCallId, this.toolTitle)
+        break
+      }
       case 'tool_execution_end':
         this.finishTool(msg.toolCallId, msg.isError, msg.result?.content)
         if (this.ask?.toolCallId === msg.toolCallId) this.ask = null
+        if (msg.parentToolCallId) break
         if (this.runningTools.delete(msg.toolCallId)) this.toolTitle = this.runningTools.values().next().value ?? null
+        break
+      case 'tool_hook_status':
+        if (msg.phase === 'end') {
+          this.runningHooks.delete(msg.hookRunId)
+          this.hookTitle = this.runningHooks.values().next().value ?? null
+        } else if (msg.phase === 'start' || this.runningHooks.has(msg.hookRunId)) {
+          this.hookTitle = `${plainText(msg.hookName) || 'hook'}: ${plainText(msg.statusMessage)}`
+          this.runningHooks.set(msg.hookRunId, this.hookTitle)
+        }
         break
       case 'session_info_changed':
         this.sessionName = msg.name ?? null
         break
       case 'agent_start':
         this.busy = true
+        this.clearRunning()
         break
       case 'agent_end':
         this.busy = false
+        this.clearRunning()
         break
       case 'extension_ui_request':
         if (
@@ -418,11 +448,19 @@ export default class OmoTab extends View {
     if (tool) Object.assign(tool, { done: true, error: Boolean(isError), result: textOf(content) })
   }
 
-  // The title omo's TUI gives its terminal, layer over layer: a running tool, a pending question, an extension's
-  // setTitle, else the session and its folder.
+  // The title omo's TUI gives its terminal (InteractiveMode.applyTerminalTitle), layer over layer: a running tool
+  // hook, a running tool, a pending question, an extension's setTitle, else the session and its folder. Control
+  // characters go, as the TUI strips them before writing the title.
   terminalTitle() {
+    return Array.from(this.titleLayer())
+      .filter((c) => c >= ' ' && (c < '\u007f' || c > '\u009f'))
+      .join('')
+  }
+
+  titleLayer() {
     const question = this.ask?.method === 'question' ? this.ask.questions[0]?.header : undefined
     const folder = this.cwd.replace(/\/+$/, '').split('/').at(-1) || this.cwd
+    if (this.hookTitle) return `${APP_TITLE} - ${this.hookTitle}`
     if (this.toolTitle) return `${APP_TITLE} - ${this.toolTitle}`
     if (question !== undefined) return `? ${question}`
     if (this.extensionTitle) return this.extensionTitle
@@ -1118,15 +1156,40 @@ function chord(keys: string): string {
 
 // How omo's TUI names a running tool in its terminal title (formatActiveToolWorkingLabel).
 function toolLabel(name: string, args: Record<string, unknown> | undefined): string {
-  const plain = (s: string) =>
-    Array.from(s, (c) => (c < ' ' || c === '\u007f' ? ' ' : c))
-      .join('')
-      .replace(/\s+/g, ' ')
-      .trim()
-  const detail = typeof args?.command === 'string' ? plain(args.command) : ''
-  const label = `Running ${plain(name) || 'tool'}${detail ? `: ${detail}` : ''}`
+  const detail = typeof args?.command === 'string' ? plainText(args.command) : ''
+  const label = `Running ${plainText(name) || 'tool'}${detail ? `: ${detail}` : ''}`
   const chars = Array.from(label)
   return chars.length <= 80 ? label : `${chars.slice(0, 77).join('')}...`
+}
+
+// Status text as one plain line, the way omo's TUI cleans it (sanitizeWorkingStatusPlainText).
+// OSC escapes go first, then CSI escapes, then line breaks and tabs become spaces and other control characters go.
+function plainText(s: string): string {
+  let text = ''
+  for (let i = 0; i < s.length; i++) {
+    if (s[i] === '\u001b' && s[i + 1] === ']') {
+      // Ends at the first BEL, else the last ST, as the TUI's greedy pattern does.
+      const bel = s.indexOf('\u0007', i + 2)
+      const st = s.lastIndexOf('\u001b\\')
+      if (bel >= 0 || st >= i + 2) {
+        i = bel >= 0 ? bel : st + 1
+        continue
+      }
+    }
+    text += s[i]
+  }
+  let out = ''
+  for (let i = 0; i < text.length; i++) {
+    const c = text[i]!
+    if (c === '\u001b' && text[i + 1] === '[') {
+      let j = i + 2
+      while (j < text.length && text[j]! >= '0' && text[j]! <= '?') j++
+      while (j < text.length && text[j]! >= ' ' && text[j]! <= '/') j++
+      if (j < text.length && text[j]! >= '@' && text[j]! <= '~') i = j
+    } else if (c === '\r' || c === '\n' || c === '\t') out += ' '
+    else if (c >= ' ' && c !== '\u007f') out += c
+  }
+  return out.replace(/\s+/g, ' ').trim()
 }
 
 // Herdr's terminal font (the layout's over settings.json's, else Herdr's own JetBrains Mono 14), so the GUI reads like
