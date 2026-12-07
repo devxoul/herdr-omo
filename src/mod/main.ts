@@ -147,7 +147,7 @@ export default class OmoTab extends View {
     this.connect(cx)
     // Opened by homo or a hand-off, the new GUI pane is the focused one; its input claims the pane once focused.
     const focusIfShown = () => {
-      if (focusedOmoPane()) this.input.focus()
+      if (this.mayHoldFocusedPane()) this.input.focus()
     }
     focusIfShown()
     cx.timer.after(600, focusIfShown)
@@ -162,7 +162,7 @@ export default class OmoTab extends View {
   }
 
   command(command: string) {
-    if (command === 'focus') this.input.focus()
+    if (command === 'focus' && this.mayHoldFocusedPane()) this.input.focus()
     // keys.json `mod:omo` sends cmd+t here: a new tab in this session's folder. Every copy hears it; the one holding
     // the keyboard answers.
     else if (command === 'new-tab' && this.inputFocused) run('tab.new', { folder: this.cwd })
@@ -210,6 +210,15 @@ export default class OmoTab extends View {
     const folders = keep((shared(FOLDERS) ?? {}) as Record<string, string>, (p) => live.has(p))
     setShared(PANES, { ...owners, [this.key]: pane })
     setShared(FOLDERS, { ...folders, [pane]: this.cwd })
+  }
+
+  // Every copy starts, and hears `focus`, alike, so focusing the input unasked would let any copy claim whichever omo
+  // pane is focused, and two copies would then rename one tab in turn. Unasked, a copy takes only its own pane or one
+  // no session holds yet.
+  mayHoldFocusedPane() {
+    const pane = focusedOmoPane()
+    if (!pane || this.ownPane) return pane === this.ownPane
+    return !Object.values((shared(PANES) ?? {}) as Record<string, string>).includes(pane)
   }
 
   // The moment this pane gains focus (back to its tab, a click on its header), the cursor goes to the input. A hidden
@@ -471,6 +480,9 @@ export default class OmoTab extends View {
   // mod pane has no terminal title, so this names the tab instead, and only while it leads the tab and the tab is
   // unnamed or still holds the name this mod gave it: a name someone else gives wins until they clear it.
   syncTabName() {
+    // The last copy to have the keyboard on a pane holds it; one that took it by mistake lets go here.
+    if (this.ownPane && (shared(PANES) as Record<string, string> | undefined)?.[this.key] !== this.ownPane)
+      this.ownPane = null
     const all = panes()
     const pane = all.find((p) => p.pane === this.ownPane)
     if (!pane || this.switching) return

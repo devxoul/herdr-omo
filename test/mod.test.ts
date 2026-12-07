@@ -354,8 +354,10 @@ describe('Herdr keys', () => {
 
 describe('tab name', () => {
   beforeEach(() => {
+    tab.key = 'k1'
     tab.cwd = '/path/to/project'
     tab.ownPane = 'p1'
+    store['omo.panes'] = { k1: 'p1' }
     paneList = [{ pane: 'p1', tab: 'tb1', terminal: null, mod: 'omo' }]
   })
 
@@ -424,6 +426,29 @@ describe('tab name', () => {
     tabList = [{ id: 'tb1', name: 'OmO - project', named: true }]
     tab.releaseTabName('p1')
     expect(ran.at(-1)).toEqual(['tab.rename', { id: 'tb1', name: '' }])
+  })
+
+  test('lets go of a pane another session took, so two copies never rename one tab in turn', () => {
+    store['omo.panes'] = { k2: 'p1' }
+    tabList = [{ id: 'tb1', name: '1', named: false }]
+    tab.syncTabName()
+    expect(ran).toEqual([])
+    expect(tab.ownPane).toBeNull()
+  })
+
+  test('takes the keyboard unasked only for its own pane or an unclaimed one', () => {
+    let focused = 0
+    tab.input = { focus: () => focused++ } as never
+    paneList = [{ pane: 'p2', tab: 'tb2', terminal: null, mod: 'omo', focused: true }]
+    tab.command('focus')
+    tab.ownPane = null
+    store['omo.panes'] = { k2: 'p2' }
+    tab.command('focus')
+    expect(focused).toBe(0)
+
+    store['omo.panes'] = {}
+    tab.command('focus')
+    expect(focused).toBe(1)
   })
 })
 
