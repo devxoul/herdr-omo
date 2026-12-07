@@ -1,0 +1,1078 @@
+// An omo session as a GUI tab. Open with
+//   tab.new {mod: "omo", props: {key: "<session id>", cwd: "<folder>"}}
+// bridge.ts runs `omo --mode rpc` under herdr-core and relays its JSONL over 127.0.0.1; this view speaks
+// omo's RPC protocol directly over that socket and replays the bridge's history on (re)connect.
+import { Buffer } from 'buffer'
+import net from 'net'
+import type { Socket } from 'net'
+
+import { h_flex, ScrollHandle, Textarea, TextareaState, TextView, v_flex } from 'gpui-base'
+import { div, View } from 'gpui-kit'
+import type { AsyncContext, ClickEvent, Context, Element, KeyEvent, NativeElement } from 'gpui-kit'
+import { checking, exec, home, nextCommand, panes, props, run, setShared, shared, theme } from 'herdr'
+
+import { textOf } from './rpc'
+import type { AnswerResponse, Ask, Command, Event, SessionStats, SlashCommand, StoredMessage } from './rpc'
+
+const RECOMMENDED = /\s*\(recommended\)\s*/i
+// Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
+const PANES = 'omo.panes'
+const FOLDERS = 'omo.cwd'
+
+// theme() resolves every name to a hex color but is typed as plain strings.
+type Theme = Record<string, `#${string}`>
+type Block = { type: 'text' | 'thinking'; text: string }
+type Tool = {
+  kind: 'tool'
+  id: string
+  name: string
+  args: Record<string, unknown>
+  done: boolean
+  error?: boolean
+  result?: string
+}
+type Item =
+  | { kind: 'user' | 'error' | 'notice'; text: string }
+  | { kind: 'assistant'; blocks: (Block | undefined)[] }
+  | Tool
+
+export default class OmoTab extends View {
+  key!: string
+  cwd!: string
+  items: Item[] = []
+  tools = new Map<string, Tool>()
+  assistant: Extract<Item, { kind: 'assistant' }> | null = null
+  ask: Ask | null = null
+  picked: Record<string, string[]> = {}
+  busy = false
+  model: string | null = null
+  connection: 'connecting' | 'connected' | 'reconnecting' | 'failed' = 'connecting'
+  failure: string | null = null
+  expanded = new Set<string>()
+  socket: Socket | null = null
+  scroll!: ScrollHandle
+  sticking = false
+  input!: TextareaState
+  inputFocused = false
+  switching = false
+  commands: SlashCommand[] = []
+  menuAt = 0
+  menuDismissed = false
+  shell: string | null = null
+  ownPane: string | null = null
+  paneFocused = false
+
+  init(_props: unknown, cx: AsyncContext) {
+    this.key = props()?.key ?? 'scratch'
+    this.cwd = props()?.cwd ?? home()
+    this.shell = props()?.shell ?? null
+    this.scroll = ScrollHandle.new()
+    this.input = TextareaState.new({ placeholder: 'Ask omo…   ⏎ send · ⇧⏎ new line' })
+    this.input.set_auto_grow(1, 10)
+    this.input.on('submit', (e, cx) => {
+      if (!e.shift) this.submit(cx)
+    })
+    this.input.on('change', (_e, cx) => {
+      this.menuAt = 0
+      this.menuDismissed = false
+      cx.notify()
+    })
+    for (const event of ['focus', 'blur'] as const)
+      this.input.on(event, (_e, cx) => {
+        this.inputFocused = event === 'focus'
+        if (this.inputFocused) this.claimPane()
+        cx.notify()
+      })
+    if (checking()) return
+    this.ownPane = (shared(PANES) as Record<string, string> | undefined)?.[this.key] ?? null
+    this.connect(cx)
+    // Opened by homo or a hand-off, the new GUI pane is the focused one; its input claims the pane once focused.
+    const focusIfShown = () => {
+      if (panes().some((p) => p.mod === 'omo' && p.focused)) this.input.focus()
+    }
+    focusIfShown()
+    cx.timer.after(600, focusIfShown)
+    cx.timer.every(200, () => this.followPaneFocus())
+    cx.spawn(async () => {
+      for (;;) {
+        const command = await nextCommand()
+        if (command === 'focus') this.input.focus()
+        // keys.json `mod:omo` sends cmd+t here: a new tab in this session's folder. Every copy hears it; the one
+        // holding the keyboard answers.
+        else if (command === 'new-tab' && this.inputFocused) run('tab.new', { folder: this.cwd })
+      }
+    })
+  }
+
+  // A mod isn't told its pane id, but while its own input has the keyboard the focused omo pane is this one. The id
+  // is kept per session in shared state, so a reloaded copy knows it, and the folder is published per pane so herdr's
+  // new-tab menu (neo-new-menu) can open tabs where this session works.
+  claimPane() {
+    const pane = panes().find((p) => p.mod === 'omo' && p.focused)?.pane
+    if (!pane || pane === this.ownPane) return
+    this.ownPane = pane
+    const live = new Set(panes().map((p) => p.pane))
+    const keep = <T>(map: Record<string, T>, alive: (k: string, v: T) => boolean) =>
+      Object.fromEntries(Object.entries(map).filter(([k, v]) => alive(k, v)))
+    const owners = keep((shared(PANES) ?? {}) as Record<string, string>, (_k, p) => live.has(p) && p !== pane)
+    const folders = keep((shared(FOLDERS) ?? {}) as Record<string, string>, (p) => live.has(p))
+    setShared(PANES, { ...owners, [this.key]: pane })
+    setShared(FOLDERS, { ...folders, [pane]: this.cwd })
+  }
+
+  // The moment this pane gains focus (back to its tab, a click on its header), the cursor goes to the input. A hidden
+  // tab's mod isn't re-rendered, so it would never see itself lose focus; a timer keeps watching while hidden. The
+  // input's own focus flag goes stale across a tab switch, so regaining the pane always refocuses.
+  followPaneFocus() {
+    const focused = this.ownPane !== null && panes().some((p) => p.pane === this.ownPane && p.focused)
+    if (focused && !this.paneFocused) this.input.focus()
+    this.paneFocused = focused
+  }
+
+  connect(cx: AsyncContext) {
+    cx.spawn(async (cx) => {
+      try {
+        const port = await this.bridgePort()
+        this.socket = await net.connect('127.0.0.1', port)
+        this.reset()
+        this.connection = 'connected'
+        this.send({ type: 'get_commands', id: 'commands' })
+        cx.notify()
+        await this.readLoop(cx)
+        this.connection = 'reconnecting'
+      } catch (error) {
+        this.connection = 'failed'
+        this.failure = errorMessage(error)
+      }
+      this.socket?.close()
+      this.socket = null
+      cx.notify()
+      // The bridge replays the whole history, so a fresh connection rebuilds the transcript from scratch. While handing
+      // the session to the TUI, reconnecting would start a bridge that fights the TUI for it.
+      if (!this.switching) cx.timer.after(2_000, (cx) => this.connect(cx))
+    })
+  }
+
+  reset() {
+    this.items = []
+    this.tools = new Map()
+    this.assistant = null
+    this.ask = null
+    this.busy = false
+  }
+
+  // `homo ensure` (this repo's cli, on PATH through bun link) owns the bridge: it reuses a live one or starts
+  // one under herdr-core. Herdr's exec PATH lacks ~/.bun/bin, so run it through bun by full path.
+  async bridgePort(): Promise<number> {
+    const result = await homo(['ensure', '--key', this.key, '--cwd', this.cwd])
+    const port = Number(result.stdout.trim())
+    if (result.code !== 0 || !port) throw new Error(result.stderr.trim() || `homo ensure exited ${result.code}`)
+    return port
+  }
+
+  // Splits on newline bytes before decoding so a multi-byte character cut across reads stays whole.
+  async readLoop(cx: AsyncContext) {
+    let pending = new Uint8Array(0)
+    for (;;) {
+      let chunk: Uint8Array | null
+      try {
+        chunk = await this.socket!.read(1 << 20)
+      } catch (error) {
+        // Herdr's socket reads give up after an idle stretch; an idle omo is not a dead bridge.
+        if (/timed out/i.test(errorMessage(error))) continue
+        throw error
+      }
+      if (!chunk) return
+      const bytes = new Uint8Array(pending.length + chunk.length)
+      bytes.set(pending)
+      bytes.set(chunk, pending.length)
+      let start = 0
+      for (let i = 0; i < bytes.length; i++) {
+        if (bytes[i] !== 10) continue
+        const line = Buffer.from(bytes.subarray(start, i)).toString('utf8')
+        start = i + 1
+        try {
+          this.handle(JSON.parse(line) as Event)
+        } catch {}
+      }
+      pending = bytes.slice(start)
+      this.follow()
+      cx.notify()
+    }
+  }
+
+  handle(msg: Event) {
+    switch (msg.type) {
+      case 'message_start': {
+        const m = msg.message
+        if (m.role === 'user') this.items.push({ kind: 'user', text: textOf(m.content) })
+        else if (m.role === 'assistant') {
+          this.startAssistant()
+          this.model = m.model ?? this.model
+        }
+        break
+      }
+      case 'message_update': {
+        const e = msg.assistantMessageEvent
+        const blocks = (this.assistant ?? this.startAssistant()).blocks
+        const block = blocks[e.contentIndex]
+        if (e.type === 'text_start' || e.type === 'thinking_start')
+          blocks[e.contentIndex] = { type: e.type === 'text_start' ? 'text' : 'thinking', text: '' }
+        else if ((e.type === 'text_delta' || e.type === 'thinking_delta') && block) block.text += e.delta
+        else if ((e.type === 'text_end' || e.type === 'thinking_end') && block) block.text = e.content ?? block.text
+        break
+      }
+      case 'message_end':
+        if (msg.message.role === 'assistant') {
+          if (msg.message.errorMessage) this.items.push({ kind: 'error', text: msg.message.errorMessage })
+          this.assistant = null
+        }
+        break
+      case 'tool_execution_start': {
+        const tool: Tool = { kind: 'tool', id: msg.toolCallId, name: msg.toolName, args: msg.args ?? {}, done: false }
+        this.tools.set(msg.toolCallId, tool)
+        this.items.push(tool)
+        break
+      }
+      case 'tool_execution_end': {
+        const tool = this.tools.get(msg.toolCallId)
+        if (tool) {
+          tool.done = true
+          tool.error = Boolean(msg.isError)
+          tool.result = textOf(msg.result?.content)
+        }
+        if (this.ask?.toolCallId === msg.toolCallId) this.ask = null
+        break
+      }
+      case 'agent_start':
+        this.busy = true
+        break
+      case 'agent_end':
+        this.busy = false
+        break
+      case 'extension_ui_request':
+        if (
+          msg.method === 'question' ||
+          msg.method === 'select' ||
+          msg.method === 'confirm' ||
+          msg.method === 'input'
+        ) {
+          this.ask = msg
+          this.picked = {}
+        } else if (msg.method === 'notify') this.items.push({ kind: 'notice', text: msg.message })
+        break
+      // The bridge replays what this tab sent too, so an answered question stays answered after a reload.
+      case 'extension_ui_response':
+        if (this.ask?.id === (msg.uiRequestId ?? msg.id)) this.ask = null
+        break
+      case 'commands_changed':
+        this.commands = msg.commands
+        break
+      case 'response':
+        if (msg.command === 'get_messages' && msg.success) this.loadMessages(msg.data.messages)
+        else if (msg.command === 'get_commands' && msg.success) this.commands = msg.data.commands
+        else if (msg.command === 'get_session_stats' && msg.success)
+          this.items.push({ kind: 'notice', text: describeStats(msg.data) })
+        else if (msg.command === 'new_session' && msg.success) this.send({ type: 'get_messages', id: 'history' })
+        else if (msg.command === 'compact' && msg.success)
+          this.items.push({ kind: 'notice', text: 'Conversation compacted.' })
+        else if (!msg.success)
+          this.items.push({ kind: 'error', text: explainFailure(msg.error ?? `${msg.command} failed`) })
+        break
+    }
+  }
+
+  // The session's past, as omo stored it: what a session handed over from the TUI already holds.
+  loadMessages(messages: StoredMessage[]) {
+    this.reset()
+    for (const m of messages) {
+      if (m.role === 'user') this.items.push({ kind: 'user', text: textOf(m.content) })
+      else if (m.role === 'assistant') {
+        this.model = m.model ?? this.model
+        const blocks: Block[] = []
+        const flush = () => {
+          if (blocks.length) this.items.push({ kind: 'assistant', blocks: blocks.splice(0) })
+        }
+        for (const c of m.content) {
+          if (c.type === 'text') blocks.push({ type: 'text', text: c.text })
+          else if (c.type === 'thinking') blocks.push({ type: 'thinking', text: c.thinking })
+          else {
+            flush()
+            const tool: Tool = { kind: 'tool', id: c.id, name: c.name, args: c.arguments ?? {}, done: false }
+            this.tools.set(c.id, tool)
+            this.items.push(tool)
+          }
+        }
+        flush()
+        if (m.errorMessage) this.items.push({ kind: 'error', text: m.errorMessage })
+      } else if (m.role === 'toolResult') {
+        const tool = this.tools.get(m.toolCallId)
+        if (tool) Object.assign(tool, { done: true, error: Boolean(m.isError), result: textOf(m.content) })
+      }
+    }
+  }
+
+  // Leaves the GUI for a terminal in the same spot (cli.ts `tui` / `shell`): an omo TUI on this session, or the shell
+  // `homo` replaced. The click focused this pane, which is how the view learns its own pane id.
+  leave(to: 'tui' | 'shell', cx: Context) {
+    const pane = panes().find((p) => p.mod === 'omo' && p.focused)?.pane
+    if (!pane || this.switching) return
+    this.switching = true
+    cx.notify()
+    cx.spawn(async (cx) => {
+      const shell = this.shell ? ['--shell', this.shell] : []
+      const result = await homo([to, '--pane', pane, '--key', this.key, '--cwd', this.cwd, ...shell])
+      if (result.code === 0) return
+      this.items.push({ kind: 'error', text: `Couldn't switch: ${result.stderr.trim()}` })
+      this.switching = false
+      if (!this.socket) this.connect(cx)
+      cx.notify()
+    })
+  }
+
+  startAssistant() {
+    this.assistant = { kind: 'assistant', blocks: [] }
+    this.items.push(this.assistant)
+    return this.assistant
+  }
+
+  send(command: Command) {
+    void this.socket?.write(`${JSON.stringify(command)}\n`)
+  }
+
+  submit(cx: Context) {
+    const message = this.input.value().trim()
+    if (!message || !this.socket) return
+    // Enter on a half-typed command picks the highlighted one rather than sending what was typed.
+    const picked = this.menu()[this.menuAt]
+    if (picked && invocation(picked) !== message) return this.complete(picked, cx)
+    this.input.set_value('')
+    if (this.ask?.method === 'input') this.answer({ value: message }, cx)
+    else if (!this.runBuiltin(message)) this.send({ type: this.busy ? 'steer' : 'prompt', message })
+    cx.notify()
+  }
+
+  // omo's own TUI commands aren't in get_commands; these have an RPC call of their own. Everything else that starts
+  // with / or $ goes to omo as a prompt, which runs extension commands and skills.
+  runBuiltin(message: string): boolean {
+    const [, name, rest] = /^\/(\S+)\s*([\s\S]*)$/.exec(message) ?? []
+    const args = rest?.trim() ?? ''
+    switch (name) {
+      case 'new':
+        this.send({ type: 'new_session' })
+        return true
+      case 'compact':
+        this.items.push({ kind: 'notice', text: 'Compacting the conversation…' })
+        this.send(args ? { type: 'compact', customInstructions: args } : { type: 'compact' })
+        return true
+      case 'session':
+        this.send({ type: 'get_session_stats', id: 'stats' })
+        return true
+      case 'name':
+        if (!args) return false
+        this.send({ type: 'set_session_name', name: args })
+        this.items.push({ kind: 'notice', text: `Session named "${args}".` })
+        return true
+      case 'reload':
+        this.send({ type: 'reload' })
+        this.items.push({ kind: 'notice', text: 'Reloading extensions, skills and prompts…' })
+        return true
+      default:
+        return false
+    }
+  }
+
+  // What the command menu offers for the text typed so far: only while it is a single /word or $word.
+  menu(): SlashCommand[] {
+    const typed = this.input.value()
+    if (this.menuDismissed || !/^[/$]\S*$/.test(typed)) return []
+    const marker = typed[0]
+    const query = typed.slice(1).toLowerCase()
+    const all = [...BUILTINS, ...this.commands].filter((c) => (c.syntax === 'dollar' ? '$' : '/') === marker)
+    const starts = all.filter((c) => c.name.toLowerCase().startsWith(query))
+    const contains = all.filter((c) => !starts.includes(c) && c.name.toLowerCase().includes(query))
+    return [...starts, ...contains].slice(0, 8)
+  }
+
+  complete(command: SlashCommand, cx: Context) {
+    const text = `${invocation(command)} `
+    this.input.set_value(text)
+    this.input.set_selected_range({ start: text.length, end: text.length })
+    this.menuDismissed = true
+    cx.notify()
+  }
+
+  menuKey(e: KeyEvent, cx: Context) {
+    const items = this.menu()
+    if (!items.length) return
+    if (e.key === 'down') this.menuAt = (this.menuAt + 1) % items.length
+    else if (e.key === 'up') this.menuAt = (this.menuAt + items.length - 1) % items.length
+    else if (e.key === 'tab') this.complete(items[this.menuAt] ?? items[0]!, cx)
+    else if (e.key === 'escape') this.menuDismissed = true
+    else return
+    cx.stop_propagation()
+    cx.notify()
+  }
+
+  answer(response: AnswerResponse, cx: Context) {
+    if (!this.ask) return
+    this.send({ type: 'extension_ui_response', id: this.ask.id, ...response })
+    this.ask = null
+    cx.notify()
+  }
+
+  // Decided before the new rows render (is the reader at the bottom?), applied in render once they exist.
+  follow() {
+    const offset = this.scroll.offset().y
+    const atEnd = offset + this.scroll.viewport_size().height >= this.scroll.content_size().height - 80
+    if (atEnd || offset === 0) this.sticking = true
+  }
+
+  toggle(id: string, cx: Context) {
+    if (this.expanded.has(id)) this.expanded.delete(id)
+    else this.expanded.add(id)
+    cx.notify()
+  }
+
+  render() {
+    const t = theme() as Theme
+    const rows = this.rows(t)
+    if (this.sticking) {
+      this.scroll.scroll_to_item(rows.length - 1)
+      this.sticking = false
+    }
+    return (
+      v_flex()
+        .id('omo-tab')
+        .size_full()
+        .bg(t.background)
+        .text_color(t.foreground)
+        .text_size(13)
+        .line_height(1.55)
+        // A click anywhere in the GUI (not just on the input) gives the input the keyboard, as a terminal pane would.
+        .on_mouse_down('left', () => this.input.focus())
+        .child(
+          v_flex().id('omo-transcript').flex_1().min_h_0().overflow_y_scroll().track_scroll(this.scroll).children(rows),
+        )
+        .child(
+          column()
+            .flex_none()
+            .pt(8)
+            .pb(14)
+            .gap(8)
+            .when(this.ask, (el) => el.child(this.question(t, this.ask!)))
+            .child(this.composer(t))
+            .child(this.footer(t)),
+        )
+    )
+  }
+
+  // One row per transcript entry, except that consecutive tool calls share one card.
+  rows(t: Theme): Element[] {
+    if (!this.items.length) return [this.empty(t)]
+    const rows: Element[] = []
+    let tools: Tool[] = []
+    const flush = () => {
+      if (tools.length)
+        rows.push(
+          column()
+            .pt(12)
+            .child(this.toolGroup(t, tools, rows.length)),
+        )
+      tools = []
+    }
+    this.items.forEach((item, i) => {
+      if (item.kind === 'tool') return tools.push(item)
+      flush()
+      const row = this.item(t, item, i)
+      if (row)
+        rows.push(
+          column()
+            .pt(i === 0 ? 24 : 16)
+            .child(row),
+        )
+    })
+    flush()
+    if (this.busy && !this.ask && !this.streamingText()) rows.push(column().pt(14).child(working(t)))
+    rows.push(div().h(24))
+    return rows
+  }
+
+  streamingText() {
+    return this.assistant?.blocks.some((b) => b?.type === 'text' && b.text.length > 0) ?? false
+  }
+
+  empty(t: Theme) {
+    return v_flex()
+      .size_full()
+      .min_h(240)
+      .items_center()
+      .justify_center()
+      .gap(6)
+      .child(div().text_size(22).font_semibold().child('omo'))
+      .child(div().text_color(t.muted).child(this.cwd.replace(home(), '~')))
+      .child(div().pt(6).text_color(t.dim).text_size(12).child('Ask anything to start.'))
+  }
+
+  item(t: Theme, item: Exclude<Item, Tool>, i: number): Element | null {
+    switch (item.kind) {
+      case 'user':
+        return h_flex()
+          .justify_end()
+          .child(div().max_w(560).px(14).py(9).rounded(14).bg(t.raised).whitespace_normal().child(item.text))
+      case 'assistant': {
+        const blocks = item.blocks.flatMap((block, b) =>
+          !block?.text.trim()
+            ? []
+            : block.type === 'thinking'
+              ? [this.thinking(t, block, `think-${i}-${b}`)]
+              : [TextView.markdown(`md-${i}-${b}`, block.text)],
+        )
+        return blocks.length ? v_flex().gap(10).min_w_0().children(blocks) : null
+      }
+      case 'error':
+        return h_flex()
+          .gap(8)
+          .px(12)
+          .py(9)
+          .rounded(10)
+          .bg(tint(t.blocked))
+          .border(1)
+          .border_color(tint(t.blocked, '55'))
+          .child(div().flex_none().text_color(t.blocked).child('!'))
+          .child(div().flex_1().min_w_0().whitespace_normal().child(item.text))
+      case 'notice':
+        return div().text_color(t.dim).text_size(12).child(item.text)
+    }
+  }
+
+  thinking(t: Theme, block: Block, id: string) {
+    const open = this.expanded.has(id)
+    return v_flex()
+      .id(id)
+      .gap(6)
+      .text_color(t.dim)
+      .text_size(12)
+      .child(
+        h_flex()
+          .id(`${id}-toggle`)
+          .gap(6)
+          .items_center()
+          .cursor_pointer()
+          .hover((s) => s.text_color(t.muted))
+          .on_click((_e, cx) => this.toggle(id, cx))
+          .child(
+            div()
+              .w(10)
+              .child(open ? '▾' : '▸'),
+          )
+          .child(div().child('Thinking')),
+      )
+      .when(open, (el) =>
+        el.child(div().ml(4).pl(12).border_l(2).border_color(t.border).whitespace_normal().child(block.text.trim())),
+      )
+  }
+
+  toolGroup(t: Theme, tools: Tool[], key: number) {
+    return v_flex()
+      .id(`tools-${key}`)
+      .min_w_0()
+      .rounded(10)
+      .border(1)
+      .border_color(t.border)
+      .bg(t.surface)
+      .overflow_hidden()
+      .children(tools.map((tool, i) => this.tool(t, tool, i > 0)))
+  }
+
+  tool(t: Theme, tool: Tool, divided: boolean) {
+    const id = `tool-${tool.id}`
+    const open = this.expanded.has(id)
+    const [mark, color] = !tool.done ? ['○', t.working] : tool.error ? ['✕', t.blocked] : ['✓', t.ansi2]
+    return v_flex()
+      .id(id)
+      .min_w_0()
+      .when(divided, (el) => el.border_t(1).border_color(t.border))
+      .child(
+        h_flex()
+          .id(`${id}-row`)
+          .h(32)
+          .px(12)
+          .gap(10)
+          .items_center()
+          .min_w_0()
+          .when(tool.result, (el) =>
+            el
+              .cursor_pointer()
+              .hover((s) => s.bg(t.hover))
+              .on_click((_e, cx) => this.toggle(id, cx)),
+          )
+          .child(div().w(12).flex_none().text_size(12).text_color(color).child(mark))
+          .child(div().flex_none().text_size(12).font_medium().child(tool.name))
+          .child(
+            div()
+              .flex_1()
+              .min_w_0()
+              .truncate()
+              .text_color(t.muted)
+              .text_size(12)
+              .font_family('JetBrains Mono')
+              .child(summarize(tool)),
+          )
+          .when(tool.result, (el) =>
+            el.child(
+              div()
+                .flex_none()
+                .text_size(11)
+                .text_color(t.dim)
+                .child(open ? '▾' : '▸'),
+            ),
+          ),
+      )
+      .when(open && tool.result, (el) =>
+        el.child(
+          div()
+            .id(`${id}-result`)
+            .max_h(260)
+            .overflow_y_scroll()
+            .px(12)
+            .py(10)
+            .bg(t.canvas)
+            .border_t(1)
+            .border_color(t.border)
+            .text_color(t.muted)
+            .text_size(12)
+            .line_height(1.45)
+            .font_family('JetBrains Mono')
+            .whitespace_normal()
+            .child(tool.result!.slice(0, 8000)),
+        ),
+      )
+  }
+
+  question(t: Theme, ask: Ask) {
+    switch (ask.method) {
+      case 'confirm':
+        return askPanel(
+          t,
+          [
+            div().font_semibold().whitespace_normal().child(ask.title),
+            div().text_color(t.muted).whitespace_normal().child(ask.message),
+          ],
+          [
+            button(t, 'omo-yes', 'Yes', 'primary', (_e, cx) => this.answer({ confirmed: true }, cx)),
+            button(t, 'omo-no', 'No', 'plain', (_e, cx) => this.answer({ confirmed: false }, cx)),
+          ],
+        )
+      case 'select':
+        return askPanel(
+          t,
+          [
+            div().font_semibold().whitespace_normal().child(ask.title),
+            v_flex()
+              .gap(6)
+              .children(
+                ask.options.map((option, o) =>
+                  optionCard(t, `omo-opt-${o}`, o, option, undefined, false, false).on_click((_e, cx) =>
+                    this.answer({ value: option }, cx),
+                  ),
+                ),
+              ),
+          ],
+          [button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx))],
+        )
+      case 'input':
+        return askPanel(
+          t,
+          [
+            div().font_semibold().whitespace_normal().child(ask.title),
+            div().text_color(t.muted).child('Type the answer below and press Enter.'),
+          ],
+          [button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx))],
+        )
+      case 'question': {
+        const complete = ask.questions.every((q) => this.picked[q.id]?.length)
+        return askPanel(
+          t,
+          ask.questions.map((q, qi) => {
+            const current = this.picked[q.id] ?? []
+            return v_flex()
+              .gap(8)
+              .child(
+                div()
+                  .text_size(11)
+                  .font_semibold()
+                  .text_color(t.dim)
+                  .child(q.multiSelect ? `${q.header.toUpperCase()} · PICK ANY` : q.header.toUpperCase()),
+              )
+              .child(div().whitespace_normal().child(q.question))
+              .child(
+                v_flex()
+                  .gap(6)
+                  .children(
+                    q.options.map((option, o) => {
+                      const picked = current.includes(option.label)
+                      return optionCard(
+                        t,
+                        `omo-q-${qi}-${o}`,
+                        o,
+                        option.label,
+                        option.description,
+                        picked,
+                        current.length > 0,
+                      ).on_click((_e, cx) => {
+                        this.picked[q.id] = !q.multiSelect
+                          ? [option.label]
+                          : picked
+                            ? current.filter((l) => l !== option.label)
+                            : [...current, option.label]
+                        cx.notify()
+                      })
+                    }),
+                  ),
+              )
+          }),
+          [
+            button(t, 'omo-answer', 'Submit', complete ? 'primary' : 'disabled', (_e, cx) => {
+              if (!complete) return
+              const answers = Object.fromEntries(
+                Object.entries(this.picked).map(([id, selected]) => [id, { selected }]),
+              )
+              this.answer({ answers }, cx)
+            }),
+            button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx)),
+          ],
+        )
+      }
+    }
+  }
+
+  composer(t: Theme) {
+    const items = this.menu()
+    return v_flex()
+      .gap(6)
+      .on_key_down((e, cx) => this.menuKey(e, cx))
+      .when(items.length > 0, (el) => el.child(this.commandMenu(t, items)))
+      .child(this.inputBox(t))
+  }
+
+  commandMenu(t: Theme, items: SlashCommand[]) {
+    const at = Math.min(this.menuAt, items.length - 1)
+    return v_flex()
+      .id('omo-commands')
+      .p(4)
+      .rounded(10)
+      .bg(t.popover)
+      .border(1)
+      .border_color(t.border)
+      .children(
+        items.map((command, i) =>
+          h_flex()
+            .id(`omo-command-${i}`)
+            .h(30)
+            .px(10)
+            .gap(10)
+            .items_center()
+            .rounded(6)
+            .min_w_0()
+            .cursor_pointer()
+            .when(i === at, (el) => el.bg(t.selected))
+            .hover((s) => s.bg(t.hover))
+            .on_click((_e, cx) => this.complete(command, cx))
+            .child(
+              div().flex_none().font_medium().font_family('JetBrains Mono').text_size(12.5).child(invocation(command)),
+            )
+            .child(
+              div()
+                .flex_1()
+                .min_w_0()
+                .truncate()
+                .text_size(12)
+                .text_color(t.muted)
+                .child(command.description ?? ''),
+            ),
+        ),
+      )
+  }
+
+  inputBox(t: Theme) {
+    const ready = Boolean(this.socket) && this.input.value().trim().length > 0
+    return h_flex()
+      .items_center()
+      .gap(8)
+      .pl(12)
+      .pr(8)
+      .py(8)
+      .rounded(14)
+      .bg(t.surface)
+      .border(1)
+      .border_color(this.inputFocused ? t.accent : t.border)
+      .on_mouse_down('left', () => this.input.focus())
+      .child(div().flex_1().min_w_0().child(Textarea.new(this.input)))
+      .child(
+        div()
+          .id('omo-send')
+          .flex_none()
+          .w(30)
+          .h(30)
+          .rounded(8)
+          .flex()
+          .items_center()
+          .justify_center()
+          .font_semibold()
+          .bg(ready ? t.accent : t.hover)
+          .text_color(ready ? t.accent_foreground : t.dim)
+          .when(ready, (el) =>
+            el
+              .cursor_pointer()
+              .hover((s) => s.opacity(0.85))
+              .on_click((_e, cx) => this.submit(cx)),
+          )
+          .child('↑'),
+      )
+  }
+
+  footer(t: Theme) {
+    const status =
+      this.connection !== 'connected'
+        ? {
+            text:
+              this.connection === 'failed'
+                ? `Bridge failed: ${this.failure}`
+                : this.connection === 'connecting'
+                  ? 'Connecting…'
+                  : 'Reconnecting…',
+            color: t.blocked,
+          }
+        : this.ask
+          ? { text: 'Waiting for you', color: t.blocked }
+          : this.busy
+            ? { text: 'Working', color: t.working }
+            : { text: 'Idle', color: t.idle }
+    return h_flex()
+      .px(4)
+      .gap(10)
+      .items_center()
+      .text_size(11.5)
+      .text_color(t.dim)
+      .child(div().min_w_0().truncate().child(this.cwd.replace(home(), '~')))
+      .when(this.model, (el) => el.child(div().child('·')).child(div().flex_none().child(this.model!)))
+      .child(div().flex_1())
+      .when(this.shell, (el) =>
+        el.child(button(t, 'omo-to-shell', 'Back to shell', 'small', (_e, cx) => this.leave('shell', cx))),
+      )
+      .child(
+        button(t, 'omo-to-tui', this.switching ? 'Switching…' : 'Open in TUI', 'small', (_e, cx) =>
+          this.leave('tui', cx),
+        ),
+      )
+      .when(this.busy && this.socket, (el) =>
+        el.child(
+          button(t, 'omo-stop', 'Stop', 'small', (_e, cx) => {
+            this.send({ type: 'abort' })
+            cx.notify()
+          }),
+        ),
+      )
+      .child(
+        h_flex()
+          .flex_none()
+          .gap(6)
+          .items_center()
+          .child(div().w(7).h(7).rounded_full().bg(status.color))
+          .child(div().child(status.text)),
+      )
+  }
+}
+
+// The readable column every part of the tab lines up on, centered on wide panes.
+function column() {
+  return v_flex().w_full().max_w(820).mx_auto().px(24).min_w_0()
+}
+
+function askPanel(t: Theme, body: Element[], actions: Element[]) {
+  return v_flex()
+    .id('omo-question')
+    .max_h(420)
+    .rounded(12)
+    .bg(t.surface)
+    .border(1)
+    .border_color(t.accent)
+    .overflow_hidden()
+    .child(div().px(16).pt(14).pb(4).text_size(11).font_semibold().text_color(t.accent).child('OMO IS ASKING'))
+    .child(v_flex().id('omo-question-body').flex_1().min_h_0().overflow_y_scroll().px(16).py(10).gap(16).children(body))
+    .child(h_flex().px(16).py(12).gap(8).border_t(1).border_color(t.border).children(actions))
+}
+
+function working(t: Theme) {
+  return h_flex()
+    .gap(8)
+    .items_center()
+    .text_size(12)
+    .text_color(t.dim)
+    .child(div().w(6).h(6).rounded_full().bg(t.working))
+    .child(div().child('Working…'))
+}
+
+// The theme's color at low alpha, for tinted backgrounds that follow light and dark themes.
+function tint(color: `#${string}`, alpha = '1f'): `#${string}` {
+  return `${color.slice(0, 7)}${alpha}` as `#${string}`
+}
+
+function button(
+  t: Theme,
+  id: string,
+  label: string,
+  kind: 'primary' | 'plain' | 'disabled' | 'small',
+  onClick: (event: ClickEvent, cx: Context) => void,
+): NativeElement {
+  const el = h_flex()
+    .id(id)
+    .h(kind === 'small' ? 22 : 30)
+    .px(kind === 'small' ? 8 : 14)
+    .items_center()
+    .justify_center()
+    .rounded(kind === 'small' ? 6 : 8)
+    .text_size(kind === 'small' ? 11.5 : 12.5)
+    .font_medium()
+    .border(1)
+    .child(label)
+  if (kind === 'disabled') return el.bg(t.hover).border_color(t.hover).text_color(t.dim)
+  return el
+    .cursor_pointer()
+    .bg(kind === 'primary' ? t.accent : t.raised)
+    .border_color(kind === 'primary' ? t.accent : t.border)
+    .text_color(kind === 'primary' ? t.accent_foreground : t.foreground)
+    .hover((s) => s.opacity(0.85))
+    .on_click(onClick)
+}
+
+// Once something is picked, the other cards dim so the pick stands out.
+function optionCard(
+  t: Theme,
+  id: string,
+  index: number,
+  label: string,
+  description: string | undefined,
+  picked: boolean,
+  anyPicked: boolean,
+) {
+  return h_flex()
+    .id(id)
+    .gap(12)
+    .px(12)
+    .py(10)
+    .rounded(10)
+    .items_start()
+    .min_w_0()
+    .cursor_pointer()
+    .bg(picked ? t.selected : t.raised)
+    .border(1)
+    .border_color(picked ? t.accent : t.border)
+    .when(anyPicked && !picked, (el) => el.opacity(0.55))
+    .hover((s) => s.border_color(t.accent))
+    .child(
+      div()
+        .w(20)
+        .h(20)
+        .flex_none()
+        .rounded_full()
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(11)
+        .font_semibold()
+        .bg(picked ? t.accent : t.hover)
+        .text_color(picked ? t.accent_foreground : t.muted)
+        .child(String(index + 1)),
+    )
+    .child(
+      v_flex()
+        .flex_1()
+        .min_w_0()
+        .gap(2)
+        .child(
+          h_flex()
+            .gap(8)
+            .items_center()
+            .flex_wrap()
+            .child(div().font_medium().whitespace_normal().child(label.replace(RECOMMENDED, ' ').trim()))
+            .when(RECOMMENDED.test(label), (el) =>
+              el.child(
+                div()
+                  .px(6)
+                  .rounded(4)
+                  .border(1)
+                  .border_color(t.accent)
+                  .text_color(t.accent)
+                  .text_size(10.5)
+                  .child('Recommended'),
+              ),
+            ),
+        )
+        .when(description, (el) =>
+          el.child(div().text_size(12).text_color(t.muted).whitespace_normal().child(description!)),
+        ),
+    )
+}
+
+function summarize(tool: Tool): string {
+  const a = tool.args
+  const questions = a.questions as { question?: string }[] | undefined
+  const line =
+    questions?.[0]?.question ??
+    a.command ??
+    a.summary ??
+    a.path ??
+    a.file_path ??
+    a.pattern ??
+    a.query ??
+    a.url ??
+    a.description ??
+    a.op
+  return String(line ?? JSON.stringify(a))
+    .split('\n')[0]!
+    .slice(0, 200)
+}
+
+async function homo(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
+  const bin = `${home()}/.bun/bin`
+  return exec(`${bin}/bun`, [`${bin}/homo`, ...args], { timeout: 60_000 }).catch((error) => ({
+    code: 1,
+    stdout: '',
+    stderr: errorMessage(error),
+  }))
+}
+
+const BUILTINS: SlashCommand[] = [
+  { name: 'new', description: 'Start a new session', source: 'extension', syntax: 'slash' },
+  {
+    name: 'compact',
+    description: 'Compact the conversation (optional instructions)',
+    source: 'extension',
+    syntax: 'slash',
+  },
+  { name: 'session', description: 'Show session stats', source: 'extension', syntax: 'slash' },
+  { name: 'name', description: 'Name this session', source: 'extension', syntax: 'slash' },
+  { name: 'reload', description: 'Reload extensions, skills and prompts', source: 'extension', syntax: 'slash' },
+]
+
+function invocation(command: SlashCommand): string {
+  return `${command.syntax === 'dollar' ? '$' : '/'}${command.name}`
+}
+
+function describeStats(stats: SessionStats): string {
+  const k = (n: number) => (n >= 1000 ? `${Math.round(n / 100) / 10}k` : String(n))
+  const cost = stats.cost ? ` · $${stats.cost.toFixed(2)}` : ''
+  return `Session ${stats.sessionId} · ${stats.userMessages} prompts, ${stats.assistantMessages} replies, ${stats.toolCalls} tool calls · ${k(stats.tokens.total)} tokens (${k(stats.tokens.input)} in, ${k(stats.tokens.output)} out, ${k(stats.tokens.cacheRead)} cached)${cost}`
+}
+
+// omo's wording is written for RPC clients ("resend with unknownCommandAsText"); say what the person can do instead.
+function explainFailure(error: string): string {
+  const interactive = /^(\/\S+) is an interactive command/.exec(error)
+  return interactive ? `${interactive[1]} only works in the TUI. Use Open in TUI to run it there.` : error
+}
+
+function errorMessage(error: unknown): string {
+  return error instanceof Error ? error.message : String(error)
+}

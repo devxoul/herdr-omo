@@ -1,19 +1,23 @@
 {
   "name": "herdr-omo",
   "version": "0.1.0",
-  "description": "omo as a GUI tab in Herdr, with hand-off to and from the omo TUI",
-  "repository": {
-    "type": "git",
-    "url": "https://github.com/devxoul/herdr-omo.git"
+  "private": true,
+  "bin": {
+    "homo": "src/cli.ts"
   },
   "type": "module",
+  "scripts": {
+    "build": "bun scripts/build.ts",
+    "types": "cp ~/.config/herdr-app/herdr.d.ts ~/.config/herdr-app/gpui-kit.d.ts src/mod/",
+    "typecheck": "bun run types && tsgo --noEmit -p tsconfig.json && tsgo --noEmit -p src/mod/tsconfig.json",
+    "lint": "oxlint .",
+    "format": "oxfmt --write .",
+    "format:check": "oxfmt --check ."
+  },
   "devDependencies": {
     "@types/bun": "*",
     "@typescript/native-preview": "^7.0.0-dev.20260513.1",
     "oxfmt": "^0.42.0",
     "oxlint": "^1.57.0"
-  },
-  "engines": {
-    "bun": ">=1.3.0"
   }
 }
