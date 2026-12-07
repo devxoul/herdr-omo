@@ -5,20 +5,24 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from 'node
 import { join } from 'node:path'
 
 import { xterm } from './mod/ansi'
-import { THEME_STATUS } from './mod/rpc'
-import type { Palette } from './mod/rpc'
+import { SESSIONS_COMMAND, SESSIONS_STATUS, THEME_STATUS } from './mod/rpc'
+import type { Palette, SavedSession } from './mod/rpc'
 import { TUI_DIR } from './paths'
 
 // Minimal structural slice of omo's ExtensionAPI (senpi core/extensions/types.ts).
 interface OmoContext {
   cwd: string
   agentDir: string
-  sessionManager: { getSessionId(): string }
+  sessionManager: { getSessionId(): string; getSessionDir(): string; getSessionFile(): string | undefined }
   ui: { setStatus(key: string, text: string | undefined): void }
 }
 
 interface OmoExtensionAPI {
   on(event: 'session_start' | 'session_shutdown', handler: (event: unknown, ctx: OmoContext) => void): void
+  registerCommand(
+    name: string,
+    options: { description?: string; handler: (args: string, ctx: OmoContext) => Promise<void> },
+  ): void
 }
 
 export default function herdrOmo(pi: OmoExtensionAPI): void {
@@ -26,6 +30,10 @@ export default function herdrOmo(pi: OmoExtensionAPI): void {
   if (process.env.OMO_TAB_BRIDGE) {
     pi.on('session_start', (_event, ctx) => {
       sendTheme(ctx).catch((error) => console.error(`herdr-omo: couldn't read omo's theme: ${error}`))
+    })
+    pi.registerCommand(SESSIONS_COMMAND, {
+      description: "List this folder's sessions for the herdr-omo tab",
+      handler: async (_args, ctx) => ctx.ui.setStatus(SESSIONS_STATUS, JSON.stringify(await savedSessions(ctx))),
     })
     return
   }
@@ -41,6 +49,25 @@ export default function herdrOmo(pi: OmoExtensionAPI): void {
     )
   })
   pi.on('session_shutdown', () => rmSync(file, { force: true }))
+}
+
+// The folder's sessions as the TUI's /resume lists them, newest first, without the open one. Trimmed, as the list
+// travels as one status line.
+async function savedSessions(ctx: OmoContext): Promise<SavedSession[]> {
+  const { SessionManager } = await import('@code-yeongyu/senpi')
+  const open = ctx.sessionManager.getSessionFile()
+  const sessions = await SessionManager.list(ctx.cwd, ctx.sessionManager.getSessionDir())
+  return sessions
+    .filter((s) => s.path !== open)
+    .sort((a, b) => b.modified.getTime() - a.modified.getTime())
+    .slice(0, 200)
+    .map((s) => ({
+      path: s.path,
+      name: s.name,
+      firstMessage: s.firstMessage.slice(0, 200),
+      modified: s.modified.toISOString(),
+      messageCount: s.messageCount,
+    }))
 }
 
 // A theme file's colors with its vars resolved: hex, or an ANSI index 0-15 that the tab maps to Herdr's own palette.

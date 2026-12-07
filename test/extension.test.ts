@@ -4,19 +4,32 @@ import { tmpdir } from 'node:os'
 import { join } from 'node:path'
 
 import herdrOmo, { themePalette } from '../src/extension'
+import { SESSIONS_COMMAND } from '../src/mod/rpc'
 import { TUI_DIR } from '../src/paths'
 
 type Handler = (event: unknown, context: typeof ctx) => void
 
 function fakeOmo() {
   const handlers = new Map<string, Handler>()
-  return { handlers, api: { on: (event: string, handler: Handler) => void handlers.set(event, handler) } }
+  const commands: string[] = []
+  return {
+    handlers,
+    commands,
+    api: {
+      on: (event: string, handler: Handler) => void handlers.set(event, handler),
+      registerCommand: (name: string) => void commands.push(name),
+    },
+  }
 }
 
 const ctx = {
   cwd: '/path/to/project',
   agentDir: '/path/to/agent',
-  sessionManager: { getSessionId: () => 'session-1' },
+  sessionManager: {
+    getSessionId: () => 'session-1',
+    getSessionDir: () => '/path/to/sessions',
+    getSessionFile: () => undefined,
+  },
   ui: { setStatus() {} },
 }
 const tempDir = () => mkdtempSync(join(tmpdir(), 'homo-theme-'))
@@ -57,11 +70,12 @@ describe('herdrOmo', () => {
     expect(handlers.size).toBe(0)
   })
 
-  test("only reports the theme in the GUI tab's own omo", () => {
+  test("only reports the theme and lists sessions in the GUI tab's own omo", () => {
     process.env.OMO_TAB_BRIDGE = '1'
-    const { handlers, api } = fakeOmo()
+    const { handlers, commands, api } = fakeOmo()
     herdrOmo(api)
     expect([...handlers.keys()]).toEqual(['session_start'])
+    expect(commands).toEqual([SESSIONS_COMMAND])
   })
 })
 

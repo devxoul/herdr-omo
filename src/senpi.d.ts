@@ -3,6 +3,13 @@
 declare module '@code-yeongyu/senpi' {
   export function getPackageDir(): string
 
+  export class SessionManager {
+    static list(
+      cwd: string,
+      sessionDir?: string,
+    ): Promise<{ path: string; name?: string; firstMessage: string; modified: Date; messageCount: number }[]>
+  }
+
   export class SettingsManager {
     static create(cwd: string, agentDir?: string): SettingsManager
     getTheme(): string | undefined

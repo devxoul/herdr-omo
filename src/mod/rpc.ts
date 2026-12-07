@@ -53,6 +53,18 @@ export const THEME_STATUS = 'herdr-omo.theme'
 export type Palette = Record<string, string | number>
 export type OmoTheme = { light?: Palette; dark?: Palette }
 
+// The status herdr-omo's extension sets in answer to SESSIONS_COMMAND: this folder's saved sessions, as JSON
+// `SavedSession[]`. No RPC command lists saved sessions; the extension reads them with omo's own SessionManager.
+export const SESSIONS_STATUS = 'herdr-omo.sessions'
+export const SESSIONS_COMMAND = 'herdr-omo-sessions'
+export interface SavedSession {
+  path: string
+  name?: string
+  firstMessage: string
+  modified: string
+  messageCount: number
+}
+
 export type Ask = Extract<UiRequest, { method: 'question' | 'select' | 'confirm' | 'input' | 'editor' }>
 export type QuestionAsk = Extract<Ask, { method: 'question' }>
 
@@ -108,6 +120,21 @@ export interface BashResult {
   fullOutputPath?: string
 }
 
+// A session file entry: messages, plus bookkeeping (custom, model_change, label, ...) the tab skips.
+export interface SessionEntry {
+  type: string
+  id: string
+  parentId: string | null
+  message?: StoredMessage
+  summary?: string
+}
+
+export interface TreeNode {
+  entry: SessionEntry
+  children: TreeNode[]
+  label?: string
+}
+
 export type AssistantEvent =
   | { type: 'text_start' | 'thinking_start'; contentIndex: number }
   | { type: 'text_delta' | 'thinking_delta'; contentIndex: number; delta: string }
@@ -153,6 +180,9 @@ export type Event =
   | { type: 'response'; command: 'bash'; id: string; success: true; data: BashResult }
   | { type: 'response'; command: 'bash'; id: string; success: false; error?: string }
   | { type: 'session_info_changed'; name?: string }
+  // Another session now runs behind the connection (new_session, fork, clone, switch_session), whoever asked.
+  | { type: 'session_replaced'; durableSessionId: string; cwd: string; sessionName?: string }
+  | { type: 'entry_appended'; entry: SessionEntry }
   | { type: 'extension_ui_response'; id: string; uiRequestId?: string }
   | { type: 'extension_ui_progress'; id: string; answers?: QuestionAnswers; comment?: string }
   | { type: 'question_updated'; id: string; deadlineAtMs: number }
@@ -203,6 +233,24 @@ export type Event =
     }
   | {
       type: 'response'
+      id?: string
+      command: 'get_tree'
+      success: true
+      data: { tree: TreeNode[]; leafId: string | null }
+    }
+  | {
+      type: 'response'
+      id?: string
+      command: 'get_fork_messages'
+      success: true
+      data: { messages: { entryId: string; text: string }[] }
+    }
+  | { type: 'response'; id?: string; command: 'navigate_tree'; success: true; data: { editorText?: string } }
+  | { type: 'response'; id?: string; command: 'fork'; success: true; data: { text: string; cancelled: boolean } }
+  | { type: 'response'; command: 'export_html' | 'export_jsonl'; success: true; data: { path: string } }
+  | {
+      type: 'response'
+      id?: string
       command:
         | 'prompt'
         | 'steer'
@@ -225,11 +273,17 @@ export type Event =
         | 'set_thinking_level'
         | 'set_fast_mode'
         | 'abort_bash'
+        | 'edit_user_message'
+        | 'edit_assistant_message'
+        | 'set_label'
+        | 'clone'
+        | 'switch_session'
       success: boolean
       error?: string
     }
   | {
       type: 'response'
+      id?: string
       command:
         | 'get_messages'
         | 'get_commands'
@@ -241,6 +295,12 @@ export type Event =
         | 'cycle_thinking_level'
         | 'clear_queue'
         | 'edit_queued_message'
+        | 'get_tree'
+        | 'get_fork_messages'
+        | 'navigate_tree'
+        | 'fork'
+        | 'export_html'
+        | 'export_jsonl'
       success: false
       error?: string
     }
@@ -381,7 +441,7 @@ export type Command =
   | { type: 'dequeue_message'; queuedId: string; expectedRevision: number }
   | { type: 'edit_queued_message'; id: string; queuedId: string; text: string; expectedRevision: number }
   | { type: 'set_steering_mode' | 'set_follow_up_mode'; mode: QueueMode }
-  | { type: 'abort' | 'new_session' | 'reload' | 'abort_compaction' | 'abort_retry' | 'abort_bash' }
+  | { type: 'abort' | 'new_session' | 'reload' | 'abort_compaction' | 'abort_retry' | 'abort_bash' | 'clone' }
   | { type: 'set_auto_compaction'; enabled: boolean }
   | { type: 'bash'; id: string; command: string; excludeFromContext?: boolean }
   | {
@@ -392,6 +452,8 @@ export type Command =
         | 'get_state'
         | 'get_available_models'
         | 'get_available_thinking_levels'
+        | 'get_tree'
+        | 'get_fork_messages'
       id: string
     }
   // scope: 'session' switches this session only, as the TUI's model picker does; without it omo also moves the
@@ -402,6 +464,12 @@ export type Command =
   // scope: 'turn' sets this session's level, as the TUI's thinking selector does, without remembering it for the model.
   | { type: 'set_thinking_level'; level: string; scope: 'turn' }
   | { type: 'set_fast_mode'; enabled: boolean }
+  // Selects like the TUI's /tree: a prompt moves the leaf to its parent and comes back as editorText.
+  | { type: 'navigate_tree' | 'fork'; id: string; entryId: string }
+  | { type: 'edit_user_message' | 'edit_assistant_message'; id: string; entryId: string; text: string }
+  | { type: 'set_label'; entryId: string; label?: string }
+  | { type: 'switch_session'; sessionPath: string }
+  | { type: 'export_html' | 'export_jsonl'; outputPath?: string }
   | { type: 'compact'; customInstructions?: string }
   | { type: 'set_session_name'; name: string }
   | ({ type: 'extension_ui_response'; id: string } & AnswerResponse)
