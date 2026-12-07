@@ -18,8 +18,15 @@ export type UiRequest = { type: 'extension_ui_request'; id: string; toolCallId?:
   | { method: 'input'; title: string; placeholder?: string }
   | { method: 'notify'; message: string }
   | { method: 'setTitle'; title: string }
-  | { method: 'setStatus' | 'setWidget' | 'set_editor_text' | 'editor' | 'custom_unsupported' }
+  | { method: 'setStatus'; statusKey: string; statusText?: string }
+  | { method: 'setWidget' | 'set_editor_text' | 'editor' | 'custom_unsupported' }
 )
+
+// The status herdr-omo's extension sets in the tab's omo: the colors of omo's TUI theme, as JSON `OmoTheme`.
+export const THEME_STATUS = 'herdr-omo.theme'
+// A theme's colors by omo token: hex, or an ANSI index 0-15 for the terminal's (Herdr's) own color.
+export type Palette = Record<string, string | number>
+export type OmoTheme = { light?: Palette; dark?: Palette }
 
 export type Ask = Extract<UiRequest, { method: 'question' | 'select' | 'confirm' | 'input' }>
 

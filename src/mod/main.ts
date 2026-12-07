@@ -26,8 +26,19 @@ import {
   theme,
 } from 'herdr'
 
-import { textOf } from './rpc'
-import type { AnswerResponse, Ask, Command, Content, Event, SessionStats, SlashCommand, StoredMessage } from './rpc'
+import { markdownBlocks } from './markdown'
+import { textOf, THEME_STATUS } from './rpc'
+import type {
+  AnswerResponse,
+  Ask,
+  Command,
+  Content,
+  Event,
+  OmoTheme,
+  SessionStats,
+  SlashCommand,
+  StoredMessage,
+} from './rpc'
 
 const RECOMMENDED = /\s*\(recommended\)\s*/i
 // Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
@@ -102,6 +113,7 @@ export default class OmoTab extends View {
   extensionTitle: string | null = null
   toolTitle: string | null = null
   runningTools = new Map<string, string>()
+  omoTheme: OmoTheme | null = null
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -345,6 +357,8 @@ export default class OmoTab extends View {
           this.picked = {}
         } else if (msg.method === 'notify') this.items.push({ kind: 'notice', text: msg.message })
         else if (msg.method === 'setTitle') this.extensionTitle = msg.title || null
+        else if (msg.method === 'setStatus' && msg.statusKey === THEME_STATUS)
+          this.omoTheme = msg.statusText ? (JSON.parse(msg.statusText) as OmoTheme) : null
         break
       // The bridge replays what this tab sent too, so an answered question stays answered after a reload.
       case 'extension_ui_response':
@@ -591,7 +605,7 @@ export default class OmoTab extends View {
   }
 
   render() {
-    const t = theme() as Theme
+    const t = textColors(theme() as Theme, this.omoTheme)
     font = terminalFont()
     const rows = this.rows(t)
     this.trackScroll()
@@ -732,7 +746,7 @@ export default class OmoTab extends View {
         const blocks = item.blocks.flatMap((block, b) => {
           if (!block?.text.trim()) return []
           if (block.type === 'thinking') return [this.thinking(t, block, `think-${i}-${b}`)]
-          return [TextView.markdown(`md-${i}-${b}`, block.text).selectable(true)]
+          return [markdown(t, `md-${i}-${b}`, block.text)]
         })
         return blocks.length ? v_flex().gap(10).min_w_0().children(blocks) : null
       }
@@ -742,10 +756,10 @@ export default class OmoTab extends View {
           .px(12)
           .py(9)
           .rounded(10)
-          .bg(tint(t.blocked))
+          .bg(tint(t.error))
           .border(1)
-          .border_color(tint(t.blocked, '55'))
-          .child(div().flex_none().text_color(t.blocked).child('!'))
+          .border_color(tint(t.error, '55'))
+          .child(div().flex_none().text_color(t.error).child('!'))
           .child(
             div()
               .flex_1()
@@ -765,7 +779,7 @@ export default class OmoTab extends View {
     return v_flex()
       .id(id)
       .gap(6)
-      .text_color(t.dim)
+      .text_color(t.thinking)
       .text_size(sized(12))
       .child(
         h_flex()
@@ -809,7 +823,7 @@ export default class OmoTab extends View {
   tool(t: Theme, tool: Tool, divided: boolean) {
     const id = `tool-${tool.id}`
     const open = this.expanded.has(id)
-    const [mark, color] = !tool.done ? ['○', t.working] : tool.error ? ['✕', t.blocked] : ['✓', t.ansi2]
+    const [mark, color] = !tool.done ? ['○', t.working] : tool.error ? ['✕', t.error] : ['✓', t.success]
     return v_flex()
       .id(id)
       .min_w_0()
@@ -829,7 +843,7 @@ export default class OmoTab extends View {
               .on_click((_e, cx) => this.toggle(id, cx)),
           )
           .child(div().w(12).flex_none().text_size(sized(12)).text_color(color).child(mark))
-          .child(div().flex_none().text_size(sized(12)).font_medium().child(tool.name))
+          .child(div().flex_none().text_size(sized(12)).font_medium().text_color(t.tool_title).child(tool.name))
           .child(div().flex_1().min_w_0().truncate().text_color(t.muted).text_size(sized(12)).child(summarize(tool)))
           .when(tool.result, (el) =>
             el.child(
@@ -852,7 +866,7 @@ export default class OmoTab extends View {
             .bg(t.canvas)
             .border_t(1)
             .border_color(t.border)
-            .text_color(t.muted)
+            .text_color(t.tool_output)
             .text_size(sized(12))
             .line_height(1.45)
             .child(plain(`${id}-result-text`, tool.result!.slice(0, 8000))),
@@ -1151,7 +1165,9 @@ function askPanel(t: Theme, body: Element[], actions: Element[]) {
     .border(1)
     .border_color(t.accent)
     .overflow_hidden()
-    .child(div().px(16).pt(14).pb(4).text_size(sized(11)).font_semibold().text_color(t.accent).child('OMO IS ASKING'))
+    .child(
+      div().px(16).pt(14).pb(4).text_size(sized(11)).font_semibold().text_color(t.accent_text).child('OMO IS ASKING'),
+    )
     .child(v_flex().id('omo-question-body').flex_1().min_h_0().overflow_y_scroll().px(16).py(10).gap(16).children(body))
     .child(h_flex().px(16).py(12).gap(8).border_t(1).border_color(t.border).children(actions))
 }
@@ -1164,6 +1180,90 @@ function working(t: Theme) {
     .text_color(t.dim)
     .child(div().w(6).h(6).rounded_full().bg(t.working))
     .child(div().child('Working…'))
+}
+
+// Text in the colors of omo's TUI theme (extension.ts sendTheme), its light or dark half by Herdr's background, as
+// omo picks by the terminal's. Herdr's colors fill what the theme leaves to the terminal; backgrounds stay Herdr's.
+function textColors(t: Theme, omo: OmoTheme | null): Theme {
+  const palette = isLight(t.background) ? omo?.light : omo?.dark
+  const pick = (token: string, fallback: `#${string}`): `#${string}` => {
+    const color = palette?.[token]
+    if (typeof color === 'number') return t[`ansi${color}`] ?? fallback
+    return (color as `#${string}` | undefined) ?? fallback
+  }
+  return {
+    ...t,
+    foreground: pick('text', t.foreground),
+    muted: pick('muted', t.muted),
+    dim: pick('dim', t.dim),
+    thinking: pick('thinkingText', t.dim),
+    tool_title: pick('toolTitle', t.foreground),
+    tool_output: pick('toolOutput', t.muted),
+    accent_text: pick('accent', t.accent),
+    md_heading: pick('mdHeading', t.foreground),
+    md_quote_border: pick('mdQuoteBorder', t.border),
+    md_list_bullet: pick('mdListBullet', t.accent),
+    md_hr: pick('mdHr', t.border),
+    success: pick('success', t.ansi2),
+    error: pick('error', t.blocked),
+  }
+}
+
+function isLight(color: `#${string}`): boolean {
+  const [r, g, b] = [1, 3, 5].map((i) => parseInt(color.slice(i, i + 2), 16))
+  return 0.299 * r + 0.587 * g + 0.114 * b > 127.5
+}
+
+const HEADING_SIZES = [20, 17, 15, 13.5, 13, 13]
+
+// Markdown with the structure drawn in omo's markdown colors (markdown.ts); the rest stays selectable TextView text.
+function markdown(t: Theme, id: string, source: string) {
+  const text = (key: string, md: string) => TextView.markdown(`${id}-${key}`, md).selectable(true)
+  return v_flex()
+    .gap(10)
+    .min_w_0()
+    .children(
+      markdownBlocks(source).map((block, k) => {
+        switch (block.type) {
+          case 'markdown':
+            return text(`${k}`, block.text)
+          case 'heading':
+            return div()
+              .pt(block.level <= 2 ? 6 : 2)
+              .font_semibold()
+              .text_size(sized(HEADING_SIZES[block.level - 1]!))
+              .text_color(t.md_heading)
+              .whitespace_normal()
+              .child(block.text)
+          case 'quote':
+            return div()
+              .pl(12)
+              .border_l(2)
+              .border_color(t.md_quote_border)
+              .child(text(`${k}`, block.text))
+          case 'list':
+            return v_flex()
+              .gap(4)
+              .children(
+                block.items.map((item, n) =>
+                  h_flex()
+                    .items_start()
+                    .gap(8)
+                    .pl(item.depth * 18)
+                    .child(div().flex_none().min_w(12).text_color(t.md_list_bullet).child(item.marker))
+                    .child(
+                      div()
+                        .flex_1()
+                        .min_w_0()
+                        .child(text(`${k}-${n}`, item.text)),
+                    ),
+                ),
+              )
+          case 'rule':
+            return div().h(1).my(4).bg(t.md_hr)
+        }
+      }),
+    )
 }
 
 // Only TextView text can be selected and copied, so plain text goes through Markdown escaped to read literally:
@@ -1269,7 +1369,7 @@ function optionCard(
                   .rounded(4)
                   .border(1)
                   .border_color(t.accent)
-                  .text_color(t.accent)
+                  .text_color(t.accent_text)
                   .text_size(sized(10.5))
                   .child('Recommended'),
               ),

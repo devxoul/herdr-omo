@@ -1,17 +1,25 @@
 import { afterEach, beforeEach, describe, expect, test } from 'bun:test'
-import { existsSync, readFileSync, rmSync } from 'node:fs'
+import { existsSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs'
+import { tmpdir } from 'node:os'
+import { join } from 'node:path'
 
-import herdrOmo from '../src/extension'
+import herdrOmo, { themePalette } from '../src/extension'
 import { TUI_DIR } from '../src/paths'
 
-type Handler = (event: unknown, ctx: { cwd: string; sessionManager: { getSessionId(): string } }) => void
+type Handler = (event: unknown, context: typeof ctx) => void
 
 function fakeOmo() {
   const handlers = new Map<string, Handler>()
   return { handlers, api: { on: (event: string, handler: Handler) => void handlers.set(event, handler) } }
 }
 
-const ctx = { cwd: '/path/to/project', sessionManager: { getSessionId: () => 'session-1' } }
+const ctx = {
+  cwd: '/path/to/project',
+  agentDir: '/path/to/agent',
+  sessionManager: { getSessionId: () => 'session-1' },
+  ui: { setStatus() {} },
+}
+const tempDir = () => mkdtempSync(join(tmpdir(), 'homo-theme-'))
 const saved = { ...process.env }
 const terminal = `test-${crypto.randomUUID()}`
 const file = `${TUI_DIR}/${terminal}.json`
@@ -49,10 +57,29 @@ describe('herdrOmo', () => {
     expect(handlers.size).toBe(0)
   })
 
-  test("does nothing in the GUI tab's own omo", () => {
+  test("only reports the theme in the GUI tab's own omo", () => {
     process.env.OMO_TAB_BRIDGE = '1'
     const { handlers, api } = fakeOmo()
     herdrOmo(api)
-    expect(handlers.size).toBe(0)
+    expect([...handlers.keys()]).toEqual(['session_start'])
+  })
+})
+
+describe('themePalette', () => {
+  test('resolves vars and leaves terminal defaults to Herdr', () => {
+    // given
+    const file = join(tempDir(), 'theme.json')
+    const colors = { accent: 'primary', text: '', muted: 8, dim: 244, border: 196, error: '#e06c75' }
+    writeFileSync(file, JSON.stringify({ name: 't', vars: { primary: 'orange', orange: '#fab283' }, colors }))
+
+    // when
+    const palette = themePalette(file)
+
+    // then
+    expect(palette).toEqual({ accent: '#fab283', muted: 8, dim: '#808080', border: '#ff0000', error: '#e06c75' })
+  })
+
+  test('has nothing for a theme without a file', () => {
+    expect(themePalette(join(tempDir(), 'system.json'))).toBeUndefined()
   })
 })

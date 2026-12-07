@@ -129,6 +129,21 @@ describe('streamed events', () => {
     expect(tab.ask).toBeNull()
   })
 
+  test("take omo's theme from its extension's status", () => {
+    const theme = { light: { text: '#1a1a1a' }, dark: { text: '#eeeeee', muted: 8 } }
+    feed(
+      { type: 'extension_ui_request', id: '1', method: 'setStatus', statusKey: 'other', statusText: 'x' },
+      {
+        type: 'extension_ui_request',
+        id: '2',
+        method: 'setStatus',
+        statusKey: 'herdr-omo.theme',
+        statusText: JSON.stringify(theme),
+      },
+    )
+    expect(tab.omoTheme).toEqual(theme)
+  })
+
   test('show notifications as notices', () => {
     feed({ type: 'extension_ui_request', id: 'n1', method: 'notify', message: 'Saved' })
     expect(tab.items).toEqual([{ kind: 'notice', text: 'Saved' }])
