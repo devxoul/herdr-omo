@@ -630,7 +630,7 @@ export default class OmoTab extends View {
         .child(
           column()
             .flex_none()
-            .pt(8)
+            .pt(14)
             .pb(14)
             .gap(8)
             .when(this.ask, (el) => el.child(this.question(t, this.ask!)))
