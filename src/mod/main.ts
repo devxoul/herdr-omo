@@ -161,8 +161,7 @@ export default class OmoTab extends View {
     this.busy = false
   }
 
-  // `homo ensure` (this repo's cli, on PATH through bun link) owns the bridge: it reuses a live one or starts
-  // one under herdr-core. Herdr's exec PATH lacks ~/.bun/bin, so run it through bun by full path.
+  // `homo ensure` owns the bridge: it reuses a live one or starts one under herdr-core.
   async bridgePort(): Promise<number> {
     const result = await homo(['ensure', '--key', this.key, '--cwd', this.cwd])
     const port = Number(result.stdout.trim())
@@ -1026,9 +1025,12 @@ function summarize(tool: Tool): string {
     .slice(0, 200)
 }
 
+// Baked in by `homo install`: Herdr's exec PATH has neither bun nor homo.
+declare const HOMO_BUN: string
+declare const HOMO_CLI: string
+
 async function homo(args: string[]): Promise<{ code: number; stdout: string; stderr: string }> {
-  const bin = `${home()}/.bun/bin`
-  return exec(`${bin}/bun`, [`${bin}/homo`, ...args], { timeout: 60_000 }).catch((error) => ({
+  return exec(HOMO_BUN, [HOMO_CLI, ...args], { timeout: 60_000 }).catch((error) => ({
     code: 1,
     stdout: '',
     stderr: errorMessage(error),

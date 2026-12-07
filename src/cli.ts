@@ -5,12 +5,16 @@
 //   homo tui --pane <p> --key <k> --cwd <d> [--shell <t>]  hand a GUI pane's session back to an omo TUI
 //   homo shell --pane <p> --key <k> --shell <t>          end the GUI and bring back the shell it replaced
 //   homo ensure --key <k> --cwd <d>                     start the session's bridge if needed and print its port
+//   homo install                                        build the mod into Herdr and register the omo extension
+//   homo uninstall                                      undo `homo install`
 import { randomUUID } from 'node:crypto'
 import { existsSync, readFileSync } from 'node:fs'
 import { homedir } from 'node:os'
 import { join } from 'node:path'
 import { parseArgs } from 'node:util'
 
+import { fail } from './fail'
+import { checkMod, install, uninstall } from './install'
 import { bridgeName, stateFile, TUI_DIR } from './paths'
 
 // Herdr runs this from mods with a bare environment, so name every program by its full path.
@@ -46,7 +50,14 @@ switch (positionals[0]) {
     await stopBridge(need('key'))
     await restoreShell(need('pane'), need('shell'))
     break
+  case 'install':
+    await install()
+    break
+  case 'uninstall':
+    await uninstall()
+    break
   default:
+    checkMod()
     await open(positionals.join(' ').trim())
 }
 
@@ -225,9 +236,4 @@ function need(name: keyof typeof values): string {
 
 function shellQuote(value: string): string {
   return `'${value.replaceAll("'", `'\\''`)}'`
-}
-
-function fail(message: string): never {
-  console.error(`homo: ${message}`)
-  process.exit(1)
 }
