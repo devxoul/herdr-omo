@@ -305,7 +305,7 @@ describe('Herdr keys', () => {
     return passed
   }
 
-  test('binds only the textarea chords keys.json also binds, under the composer', () => {
+  test('binds the textarea chords keys.json also binds, and copy, under the composer', () => {
     bindings = [
       { section: 'global', keys: 'cmd-]', action: 'agent.next' },
       { section: 'global', keys: 'shift-cmd-up', action: 'tab.select:1' },
@@ -317,7 +317,35 @@ describe('Herdr keys', () => {
     expect(installed.map((b) => [b.keystroke, b.context])).toEqual([
       ['cmd-]', 'OmoComposer > Input'],
       ['cmd-shift-up', 'OmoComposer > Input'],
+      ['cmd-c', 'OmoComposer > Input'],
     ])
+  })
+
+  test('copies the transcript selection unless the input has its own', () => {
+    let clipboard = ''
+    let range = { start: 0, end: 0 }
+    tab.input = { selected_range: () => range } as never
+    const copy = () => {
+      const passed: string[] = []
+      tab.copy({
+        write_to_clipboard: (text: string) => (clipboard = text),
+        stop_propagation: () => passed.push('stop'),
+        propagate: () => passed.push('on'),
+      } as never)
+      return passed
+    }
+
+    tab.select('md-1-0', { text: 'hello' })
+    expect(copy()).toEqual(['stop'])
+    expect(clipboard).toBe('hello')
+
+    range = { start: 0, end: 2 }
+    expect(copy()).toEqual(['on'])
+
+    range = { start: 0, end: 0 }
+    tab.select('user-0', null)
+    tab.select('md-1-0', null)
+    expect(copy()).toEqual(['on'])
   })
 
   test('runs the bound command instead of the textarea', () => {

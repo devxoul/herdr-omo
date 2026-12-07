@@ -7,6 +7,7 @@ import net from 'net'
 import type { Socket } from 'net'
 
 import { h_flex, ScrollHandle, Textarea, TextareaState, TextView, v_flex } from 'gpui-base'
+import type { TextViewElement, TextViewSelection } from 'gpui-base'
 import { div, View } from 'gpui-kit'
 import type { AsyncContext, ClickEvent, Context, Element, KeyEvent, NativeElement } from 'gpui-kit'
 import {
@@ -58,11 +59,14 @@ const TEXTAREA_KEYS = (
   'cmd-shift-right cmd-shift-up cmd-shift-down cmd-alt-up cmd-alt-down ctrl-a ctrl-e ctrl-shift-a ctrl-shift-e ' +
   'ctrl-cmd-space cmd-a cmd-c cmd-x cmd-v cmd-z cmd-shift-z cmd-. cmd-f cmd-shift-f'
 ).split(' ')
+const COPY = 'cmd-c'
 
 // theme() resolves every name to a hex color but is typed as plain strings.
 type Theme = Record<string, `#${string}`>
 
 let font = { family: 'JetBrains Mono', size: 14 }
+// The rendering view's selection handler, set per render like `font`, for the TextViews that render builds.
+let onSelect = (_view: string, _selection: TextViewSelection | null) => {}
 
 type Block = { type: 'text' | 'thinking'; text: string }
 type Tool = {
@@ -116,6 +120,9 @@ export default class OmoTab extends View {
   hookTitle: string | null = null
   runningHooks = new Map<string, string>()
   omoTheme: OmoTheme | null = null
+  // The transcript text selected last, by TextView id. Clicking the transcript hands the keyboard to the input, so cmd-c
+  // reaches the input rather than the TextView; the composer copies this instead.
+  selection: { view: string; text: string } | null = null
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -173,10 +180,27 @@ export default class OmoTab extends View {
   // agree, and herdrKey reads keys.json again on each press.
   bindHerdrKeys(cx: AsyncContext) {
     const bound = new Set(herdrBindings().map((b) => chord(b.keys)))
-    this.herdrKeys = TEXTAREA_KEYS.filter((k) => bound.has(chord(k)))
+    this.herdrKeys = TEXTAREA_KEYS.filter((k) => k !== COPY && bound.has(chord(k)))
     cx.bind_keys(
-      this.herdrKeys.map((keystroke) => ({ keystroke, action: keyAction(keystroke), context: 'OmoComposer > Input' })),
+      [...this.herdrKeys, COPY].map((keystroke) => ({
+        keystroke,
+        action: keyAction(keystroke),
+        context: 'OmoComposer > Input',
+      })),
     )
+  }
+
+  // cmd-c copies the transcript selection unless the input has one of its own; otherwise it goes on as any Herdr key.
+  copy(cx: Context) {
+    const { start, end } = this.input.selected_range()
+    if (start !== end || !this.selection) return this.herdrKey(COPY, cx)
+    cx.write_to_clipboard(this.selection.text)
+    cx.stop_propagation()
+  }
+
+  select(view: string, selection: TextViewSelection | null) {
+    if (selection) this.selection = { view, text: selection.text }
+    else if (this.selection?.view === view) this.selection = null
   }
 
   // Runs what keys.json binds to the chord, as Herdr would: `mod:omo` over `global`, an app command (`name`, or
@@ -269,6 +293,7 @@ export default class OmoTab extends View {
     this.busy = false
     this.sessionName = null
     this.extensionTitle = null
+    this.selection = null
     this.clearRunning()
   }
 
@@ -657,6 +682,7 @@ export default class OmoTab extends View {
   render() {
     const t = textColors(theme() as Theme, this.omoTheme)
     font = terminalFont()
+    onSelect = (view, selection) => this.select(view, selection)
     const rows = this.rows(t)
     this.trackScroll()
     if (this.pinned) {
@@ -1023,7 +1049,9 @@ export default class OmoTab extends View {
     const items = this.menu()
     const composer = this.herdrKeys.reduce(
       (el, k) => el.on_action(keyAction(k), (_e, cx) => this.herdrKey(k, cx)),
-      v_flex().key_context('OmoComposer'),
+      v_flex()
+        .key_context('OmoComposer')
+        .on_action(keyAction(COPY), (_e, cx) => this.copy(cx)),
     )
     return composer
       .gap(6)
@@ -1293,7 +1321,7 @@ const HEADING_SIZES = [20, 17, 15, 13.5, 13, 13]
 
 // Markdown with the structure drawn in omo's markdown colors (markdown.ts); the rest stays selectable TextView text.
 function markdown(t: Theme, id: string, source: string) {
-  const text = (key: string, md: string) => TextView.markdown(`${id}-${key}`, md).selectable(true)
+  const text = (key: string, md: string) => selectable(`${id}-${key}`, TextView.markdown(`${id}-${key}`, md))
   return v_flex()
     .gap(10)
     .min_w_0()
@@ -1351,7 +1379,11 @@ function plain(id: string, text: string) {
     .split(/\r?\n/)
     .map((line) => line.replace(/^[ \t]+/, (indent) => indent.replace(/\t/g, '    ').replace(/ /g, '\u00a0')))
     .join('\\\n')
-  return TextView.markdown(id, source).raw_html(false).selectable(true)
+  return selectable(id, TextView.markdown(id, source).raw_html(false))
+}
+
+function selectable(id: string, view: TextViewElement) {
+  return view.selectable(true).on_selection_change((selection) => onSelect(id, selection))
 }
 
 // The theme's color at low alpha, for tinted backgrounds that follow light and dark themes.
