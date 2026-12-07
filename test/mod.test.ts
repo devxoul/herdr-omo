@@ -18,7 +18,7 @@ let paneList: object[] = []
 let tabList: object[] = []
 let store: Record<string, unknown> = {}
 mock.module('herdr', () => ({
-  ...outsideHerdr(['checking', 'exec', 'home', 'nextCommand', 'props', 'theme']),
+  ...outsideHerdr(['checking', 'exec', 'home', 'nextCommand', 'props', 'settings', 'theme']),
   panes: () => paneList,
   spaces: () => [{ tabs: tabList }],
   shared: (key: string) => store[key],

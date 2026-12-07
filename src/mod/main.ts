@@ -20,6 +20,7 @@ import {
   props,
   run,
   setShared,
+  settings,
   shared,
   spaces,
   theme,
@@ -49,6 +50,9 @@ const TEXTAREA_KEYS = (
 
 // theme() resolves every name to a hex color but is typed as plain strings.
 type Theme = Record<string, `#${string}`>
+
+let font = { family: 'JetBrains Mono', size: 14 }
+
 type Block = { type: 'text' | 'thinking'; text: string }
 type Tool = {
   kind: 'tool'
@@ -588,6 +592,7 @@ export default class OmoTab extends View {
 
   render() {
     const t = theme() as Theme
+    font = terminalFont()
     const rows = this.rows(t)
     this.trackScroll()
     if (this.pinned) {
@@ -600,7 +605,8 @@ export default class OmoTab extends View {
         .size_full()
         .bg(t.background)
         .text_color(t.foreground)
-        .text_size(13)
+        .font_family(font.family)
+        .text_size(font.size)
         .line_height(1.55)
         // A click anywhere in the GUI (not just on the input) gives the input the keyboard, as a terminal pane would.
         // On release, so it lands after Herdr's own handling of the press and after a click or text selection ends.
@@ -651,7 +657,7 @@ export default class OmoTab extends View {
           .rounded_full()
           .bg(t.accent)
           .text_color(t.accent_foreground)
-          .text_size(12)
+          .text_size(sized(12))
           .font_medium()
           .shadow_md()
           .cursor_pointer()
@@ -703,9 +709,9 @@ export default class OmoTab extends View {
       .items_center()
       .justify_center()
       .gap(6)
-      .child(div().text_size(22).font_semibold().child('omo'))
+      .child(div().text_size(sized(22)).font_semibold().child('omo'))
       .child(div().text_color(t.muted).child(this.cwd.replace(home(), '~')))
-      .child(div().pt(6).text_color(t.dim).text_size(12).child('Ask anything to start.'))
+      .child(div().pt(6).text_color(t.dim).text_size(sized(12)).child('Ask anything to start.'))
   }
 
   item(t: Theme, item: Exclude<Item, Tool>, i: number): Element | null {
@@ -734,7 +740,7 @@ export default class OmoTab extends View {
           .child(div().flex_none().text_color(t.blocked).child('!'))
           .child(div().flex_1().min_w_0().whitespace_normal().child(item.text))
       case 'notice':
-        return div().text_color(t.dim).text_size(12).child(item.text)
+        return div().text_color(t.dim).text_size(sized(12)).child(item.text)
     }
   }
 
@@ -744,7 +750,7 @@ export default class OmoTab extends View {
       .id(id)
       .gap(6)
       .text_color(t.dim)
-      .text_size(12)
+      .text_size(sized(12))
       .child(
         h_flex()
           .id(`${id}-toggle`)
@@ -799,23 +805,14 @@ export default class OmoTab extends View {
               .hover((s) => s.bg(t.hover))
               .on_click((_e, cx) => this.toggle(id, cx)),
           )
-          .child(div().w(12).flex_none().text_size(12).text_color(color).child(mark))
-          .child(div().flex_none().text_size(12).font_medium().child(tool.name))
-          .child(
-            div()
-              .flex_1()
-              .min_w_0()
-              .truncate()
-              .text_color(t.muted)
-              .text_size(12)
-              .font_family('JetBrains Mono')
-              .child(summarize(tool)),
-          )
+          .child(div().w(12).flex_none().text_size(sized(12)).text_color(color).child(mark))
+          .child(div().flex_none().text_size(sized(12)).font_medium().child(tool.name))
+          .child(div().flex_1().min_w_0().truncate().text_color(t.muted).text_size(sized(12)).child(summarize(tool)))
           .when(tool.result, (el) =>
             el.child(
               div()
                 .flex_none()
-                .text_size(11)
+                .text_size(sized(11))
                 .text_color(t.dim)
                 .child(open ? '▾' : '▸'),
             ),
@@ -833,9 +830,8 @@ export default class OmoTab extends View {
             .border_t(1)
             .border_color(t.border)
             .text_color(t.muted)
-            .text_size(12)
+            .text_size(sized(12))
             .line_height(1.45)
-            .font_family('JetBrains Mono')
             .whitespace_normal()
             .child(tool.result!.slice(0, 8000)),
         ),
@@ -892,7 +888,7 @@ export default class OmoTab extends View {
               .gap(8)
               .child(
                 div()
-                  .text_size(11)
+                  .text_size(sized(11))
                   .font_semibold()
                   .text_color(t.dim)
                   .child(q.multiSelect ? `${q.header.toUpperCase()} · PICK ANY` : q.header.toUpperCase()),
@@ -973,15 +969,13 @@ export default class OmoTab extends View {
             .when(i === at, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))
             .on_click((_e, cx) => this.complete(command, cx))
-            .child(
-              div().flex_none().font_medium().font_family('JetBrains Mono').text_size(12.5).child(invocation(command)),
-            )
+            .child(div().flex_none().font_medium().text_size(sized(12.5)).child(invocation(command)))
             .child(
               div()
                 .flex_1()
                 .min_w_0()
                 .truncate()
-                .text_size(12)
+                .text_size(sized(12))
                 .text_color(t.muted)
                 .child(command.description ?? ''),
             ),
@@ -1041,7 +1035,7 @@ export default class OmoTab extends View {
       .px(4)
       .gap(10)
       .items_center()
-      .text_size(11.5)
+      .text_size(sized(11.5))
       .text_color(t.dim)
       .child(div().min_w_0().truncate().child(this.cwd.replace(home(), '~')))
       .when(this.model, (el) => el.child(div().child('·')).child(div().flex_none().child(this.model!)))
@@ -1099,6 +1093,20 @@ function toolLabel(name: string, args: Record<string, unknown> | undefined): str
   return chars.length <= 80 ? label : `${chars.slice(0, 77).join('')}...`
 }
 
+// Herdr's terminal font (the layout's over settings.json's, else Herdr's own JetBrains Mono 14), so the GUI reads like
+// the TUI. Read once per render; sizes below are as designed at 13px and scale to it.
+function terminalFont() {
+  const look = settings()
+  return {
+    family: (look.font as string | undefined) ?? 'JetBrains Mono',
+    size: (look.font_size as number | undefined) ?? 14,
+  }
+}
+
+function sized(px: number): number {
+  return (px * font.size) / 13
+}
+
 function keyAction(keystroke: string): string {
   return `omo_key_${TEXTAREA_KEYS.indexOf(keystroke)}`
 }
@@ -1121,7 +1129,7 @@ function askPanel(t: Theme, body: Element[], actions: Element[]) {
     .border(1)
     .border_color(t.accent)
     .overflow_hidden()
-    .child(div().px(16).pt(14).pb(4).text_size(11).font_semibold().text_color(t.accent).child('OMO IS ASKING'))
+    .child(div().px(16).pt(14).pb(4).text_size(sized(11)).font_semibold().text_color(t.accent).child('OMO IS ASKING'))
     .child(v_flex().id('omo-question-body').flex_1().min_h_0().overflow_y_scroll().px(16).py(10).gap(16).children(body))
     .child(h_flex().px(16).py(12).gap(8).border_t(1).border_color(t.border).children(actions))
 }
@@ -1130,7 +1138,7 @@ function working(t: Theme) {
   return h_flex()
     .gap(8)
     .items_center()
-    .text_size(12)
+    .text_size(sized(12))
     .text_color(t.dim)
     .child(div().w(6).h(6).rounded_full().bg(t.working))
     .child(div().child('Working…'))
@@ -1155,7 +1163,7 @@ function button(
     .items_center()
     .justify_center()
     .rounded(kind === 'small' ? 6 : 8)
-    .text_size(kind === 'small' ? 11.5 : 12.5)
+    .text_size(sized(kind === 'small' ? 11.5 : 12.5))
     .font_medium()
     .border(1)
     .child(label)
@@ -1202,7 +1210,7 @@ function optionCard(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(11)
+        .text_size(sized(11))
         .font_semibold()
         .bg(picked ? t.accent : t.hover)
         .text_color(picked ? t.accent_foreground : t.muted)
@@ -1227,13 +1235,13 @@ function optionCard(
                   .border(1)
                   .border_color(t.accent)
                   .text_color(t.accent)
-                  .text_size(10.5)
+                  .text_size(sized(10.5))
                   .child('Recommended'),
               ),
             ),
         )
         .when(description, (el) =>
-          el.child(div().text_size(12).text_color(t.muted).whitespace_normal().child(description!)),
+          el.child(div().text_size(sized(12)).text_color(t.muted).whitespace_normal().child(description!)),
         ),
     )
 }
