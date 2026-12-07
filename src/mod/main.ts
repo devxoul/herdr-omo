@@ -129,8 +129,8 @@ export default class OmoTab extends View {
     }
     focusIfShown()
     cx.timer.after(600, focusIfShown)
-    cx.timer.every(200, () => {
-      this.followPaneFocus()
+    cx.timer.every(200, (cx) => {
+      this.followPaneFocus(cx)
       this.syncTabName()
     })
     cx.spawn(async () => {
@@ -191,10 +191,16 @@ export default class OmoTab extends View {
 
   // The moment this pane gains focus (back to its tab, a click on its header), the cursor goes to the input. A hidden
   // tab's mod isn't re-rendered, so it would never see itself lose focus; a timer keeps watching while hidden. The
-  // input's own focus flag goes stale across a tab switch, so regaining the pane always refocuses.
-  followPaneFocus() {
+  // input's own focus flag goes stale across a tab switch, so regaining the pane always refocuses, and once more
+  // shortly after in case Herdr settles its own focus on the newly shown tab after this tick.
+  followPaneFocus(cx: AsyncContext) {
     const focused = this.ownPane !== null && panes().some((p) => p.pane === this.ownPane && p.focused)
-    if (focused && !this.paneFocused) this.input.focus()
+    if (focused && !this.paneFocused) {
+      this.input.focus()
+      cx.timer.after(300, () => {
+        if (this.paneFocused) this.input.focus()
+      })
+    }
     this.paneFocused = focused
   }
 
@@ -570,7 +576,8 @@ export default class OmoTab extends View {
         .text_size(13)
         .line_height(1.55)
         // A click anywhere in the GUI (not just on the input) gives the input the keyboard, as a terminal pane would.
-        .on_mouse_down('left', () => this.input.focus())
+        // On release, so it lands after Herdr's own handling of the press and after a click or text selection ends.
+        .on_mouse_up('left', () => this.input.focus())
         .child(
           v_flex().id('omo-transcript').flex_1().min_h_0().overflow_y_scroll().track_scroll(this.scroll).children(rows),
         )
