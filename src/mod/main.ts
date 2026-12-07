@@ -42,6 +42,7 @@ import type {
   AnswerResponse,
   Ask,
   Command,
+  CompactionReason,
   Content,
   Event,
   Model,
@@ -56,6 +57,8 @@ import type {
 import { columnAt, lineRange, ordered, selectedText, sliceRuns, wordAt } from './selection'
 import type { Line, Pos } from './selection'
 import { SettingsPanel } from './settings'
+import { compactionLabel, contextText, fallbackExhausted, formatTokens, retryLabel, usageText } from './status'
+import type { Retry } from './status'
 
 const RECOMMENDED = /\s*\(recommended\)\s*/i
 // Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
@@ -183,6 +186,14 @@ export default class OmoTab extends View {
   subagentCost: number | null = null
   jobs = new JobWidgets()
   jobsExpiry: number | null = null
+  stats: SessionStats | null = null
+  // Set by what changes usage; the timer asks once for the lot, so a replayed history doesn't ask per turn.
+  statsStale = false
+  autoCompaction = true
+  compacting: CompactionReason | null = null
+  // A manual compaction's end already told how it went; its `compact` response says it again.
+  manualCompactionEnded = false
+  retry: Retry | null = null
   // The transcript text selected last, by TextView id. Clicking the transcript hands the keyboard to the input, so cmd-c
   // reaches the input rather than the TextView; the composer copies this instead.
   selection: { view: string; text: string } | null = null
@@ -266,6 +277,12 @@ export default class OmoTab extends View {
     focusIfShown()
     cx.timer.after(600, focusIfShown)
     cx.timer.every(200, (cx) => {
+      if (this.statsStale && this.socket) {
+        this.statsStale = false
+        this.send({ type: 'get_session_stats', id: 'usage' })
+      }
+      // The retry countdown.
+      if (this.retry) cx.notify()
       this.syncRetained(cx)
       // A retained block that met a glyph not measured yet; this view draws the measuring.
       if (this.glyphs.ready && this.glyphs.missing.size) cx.notify()
@@ -490,6 +507,7 @@ export default class OmoTab extends View {
         this.connection = 'connected'
         this.send({ type: 'get_commands', id: 'commands' })
         this.send({ type: 'get_state', id: 'state' })
+        this.send({ type: 'get_session_stats', id: 'usage' })
         cx.notify()
         await this.readLoop(cx)
         this.connection = 'reconnecting'
@@ -514,6 +532,8 @@ export default class OmoTab extends View {
     this.busy = false
     this.sessionName = null
     this.extensionTitle = null
+    this.compacting = null
+    this.retry = null
     this.selection = null
     this.proseSelection = null
     this.proseLayouts.clear()
@@ -644,7 +664,40 @@ export default class OmoTab extends View {
         break
       case 'agent_end':
         this.busy = false
+        this.statsStale = true
         this.clearRunning()
+        break
+      case 'compaction_start':
+        this.compacting = msg.reason
+        break
+      case 'compaction_end':
+        this.compacting = null
+        this.statsStale = true
+        this.manualCompactionEnded = msg.reason === 'manual'
+        if (msg.result)
+          this.items.push({ kind: 'notice', text: `Compacted from ${formatTokens(msg.result.tokensBefore)} tokens.` })
+        else if (msg.aborted) this.items.push({ kind: 'notice', text: 'Compaction cancelled.' })
+        else this.items.push({ kind: 'error', text: msg.errorMessage ?? 'Compaction failed.' })
+        break
+      case 'auto_retry_start':
+        this.retry = { attempt: msg.attempt, maxAttempts: msg.maxAttempts, until: Date.now() + msg.delayMs }
+        break
+      case 'auto_retry_end':
+        this.retry = null
+        if (!msg.success && msg.finalError !== 'Retry cancelled')
+          this.items.push({
+            kind: 'error',
+            text: `Retry failed after ${msg.attempt} attempts: ${msg.finalError ?? 'Unknown error'}`,
+          })
+        break
+      case 'retry_fallback_exhausted':
+        this.items.push({ kind: 'error', text: fallbackExhausted(msg.chainKey, msg.lastError, msg.failures) })
+        break
+      case 'account_failover':
+        this.items.push({
+          kind: 'notice',
+          text: `${msg.provider}: switched account ${msg.from} → ${msg.to} (${msg.reason}).`,
+        })
         break
       case 'extension_ui_request':
         if (
@@ -711,6 +764,7 @@ export default class OmoTab extends View {
           if (msg.data.ordered) this.setQueue(msg.data.ordered)
           this.steeringMode = msg.data.steeringMode ?? this.steeringMode
           this.followUpMode = msg.data.followUpMode ?? this.followUpMode
+          this.autoCompaction = msg.data.autoCompactionEnabled
         } else if (msg.command === 'get_available_models' && msg.success) this.models = msg.data.models
         else if (msg.command === 'get_available_thinking_levels' && msg.success) this.thinkingLevels = msg.data.levels
         else if (msg.command === 'cycle_model' && msg.success) {
@@ -734,12 +788,17 @@ export default class OmoTab extends View {
               text: 'That queued message was already sent; your edit is back in the editor.',
             })
           }
-        } else if (msg.command === 'get_session_stats' && msg.success)
-          this.items.push({ kind: 'notice', text: describeStats(msg.data) })
-        else if (msg.command === 'new_session' && msg.success) this.send({ type: 'get_messages', id: 'history' })
-        else if (msg.command === 'compact' && msg.success)
-          this.items.push({ kind: 'notice', text: 'Conversation compacted.' })
-        else if (!msg.success)
+        } else if (msg.command === 'get_session_stats' && msg.success) {
+          this.stats = msg.data
+          if (msg.id === 'stats') this.items.push({ kind: 'notice', text: describeStats(msg.data) })
+        } else if (msg.command === 'new_session' && msg.success) {
+          this.send({ type: 'get_messages', id: 'history' })
+          this.statsStale = true
+        } else if (msg.command === 'compact') {
+          if (!msg.success && !this.manualCompactionEnded)
+            this.items.push({ kind: 'error', text: msg.error ?? 'compact failed' })
+          this.manualCompactionEnded = false
+        } else if (!msg.success)
           this.items.push({ kind: 'error', text: explainFailure(msg.error ?? `${msg.command} failed`) })
         break
     }
@@ -997,8 +1056,8 @@ export default class OmoTab extends View {
       case 'new':
         this.send({ type: 'new_session' })
         return true
+      // compaction_start and compaction_end tell how it goes.
       case 'compact':
-        this.items.push({ kind: 'notice', text: 'Compacting the conversation…' })
         this.send(args ? { type: 'compact', customInstructions: args } : { type: 'compact' })
         return true
       case 'session':
@@ -1468,7 +1527,12 @@ export default class OmoTab extends View {
       })
     })
     flush()
-    if (this.busy && !this.ask && !this.streamingText()) rows.push(column().pt(14).child(working(t)))
+    if ((this.busy || this.compacting) && !this.ask && !this.streamingText())
+      rows.push(
+        column()
+          .pt(14)
+          .child(working(t, this.activity() ?? 'Working…')),
+      )
     rows.push(div().h(24))
     return rows
   }
@@ -1841,12 +1905,60 @@ export default class OmoTab extends View {
     if (this.connection === 'connecting') return { text: 'Connecting…', color: t.blocked }
     if (this.connection === 'reconnecting') return { text: 'Reconnecting…', color: t.blocked }
     if (this.ask) return { text: 'Waiting for you', color: t.blocked }
+    const activity = this.activity()
+    if (activity) return { text: activity, color: t.working }
     if (this.busy) return { text: 'Working', color: t.working }
     return { text: 'Idle', color: t.idle }
   }
 
+  // What omo is doing besides the turn itself, as the TUI's status line says it.
+  activity(): string | null {
+    if (this.compacting) return compactionLabel(this.compacting)
+    if (this.retry) return retryLabel(this.retry, Date.now())
+    return null
+  }
+
+  // A retry or a compaction cancels on its own, without stopping the turn around it.
+  stopButton(t: Theme) {
+    if (this.retry) return button(t, 'omo-stop', 'Cancel retry', 'small', () => this.send({ type: 'abort_retry' }))
+    if (this.compacting) return button(t, 'omo-stop', 'Cancel', 'small', () => this.send({ type: 'abort_compaction' }))
+    if (this.busy) return button(t, 'omo-stop', 'Stop', 'small', (_e, cx) => this.stop(cx))
+    return null
+  }
+
+  // Usage and the context meter like the TUI's footer; the meter's (auto) toggles auto-compaction for this session.
+  usage(t: Theme): Element[] {
+    if (!this.stats) return []
+    const usage = usageText(this.stats)
+    const context = contextText(this.stats)
+    const parts: Element[] = []
+    if (usage) parts.push(div().flex_none().child(usage))
+    if (context)
+      parts.push(
+        h_flex()
+          .id('omo-context')
+          .flex_none()
+          .gap(4)
+          .cursor_pointer()
+          .hover((s) => s.text_color(t.foreground))
+          .on_click((_e, cx) => {
+            this.send({ type: 'set_auto_compaction', enabled: !this.autoCompaction })
+            this.send({ type: 'get_state', id: 'state' })
+            cx.notify()
+          })
+          .child(
+            div()
+              .when(context.percent > 70, (el) => el.text_color(context.percent > 90 ? t.error : t.warning))
+              .child(context.text),
+          )
+          .child(div().child(this.autoCompaction ? '(auto)' : '(auto off)')),
+      )
+    return parts.flatMap((part) => [div().child('·'), part])
+  }
+
   footer(t: Theme) {
     const status = this.status(t)
+    const stop = this.socket ? this.stopButton(t) : null
     return h_flex()
       .px(4)
       .gap(10)
@@ -1855,6 +1967,7 @@ export default class OmoTab extends View {
       .text_color(t.dim)
       .child(div().min_w_0().truncate().child(this.cwd.replace(home(), '~')))
       .when(this.model, (el) => el.child(div().child('·')).child(this.modelControls(t)))
+      .children(this.usage(t))
       .when(this.subagentCost !== null, (el) =>
         el.child(div().child('·')).child(
           div()
@@ -1879,9 +1992,7 @@ export default class OmoTab extends View {
           this.leave('tui', cx),
         ),
       )
-      .when(this.busy && this.socket, (el) =>
-        el.child(button(t, 'omo-stop', 'Stop', 'small', (_e, cx) => this.stop(cx))),
-      )
+      .when(stop, (el) => el.child(stop!))
       .child(
         h_flex()
           .flex_none()
@@ -2056,14 +2167,14 @@ function askPanel(t: Theme, body: Element[], actions: Element[]) {
     .child(h_flex().px(16).py(12).gap(8).border_t(1).border_color(t.border).children(actions))
 }
 
-function working(t: Theme) {
+function working(t: Theme, label: string) {
   return h_flex()
     .gap(8)
     .items_center()
     .text_size(sized(12))
     .text_color(t.dim)
     .child(div().w(6).h(6).rounded_full().bg(t.working))
-    .child(div().child('Working…'))
+    .child(div().child(label))
 }
 
 // Text in the colors of omo's TUI theme (extension.ts sendTheme), its light or dark half by Herdr's background, as

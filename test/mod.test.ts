@@ -165,12 +165,90 @@ describe('streamed events', () => {
   test('describe session stats', () => {
     const tokens = { input: 1200, output: 300, cacheRead: 45_000, cacheWrite: 0, total: 46_500 }
     const data = { sessionId: 's1', userMessages: 2, assistantMessages: 3, toolCalls: 4, tokens, cost: 0.125 }
-    feed({ type: 'response', command: 'get_session_stats', success: true, data })
+    feed({ type: 'response', id: 'stats', command: 'get_session_stats', success: true, data })
     expect(tab.items).toEqual([
       {
         kind: 'notice',
         text: 'Session s1 · 2 prompts, 3 replies, 4 tool calls · 46.5k tokens (1.2k in, 300 out, 45k cached) · $0.13',
       },
+    ])
+  })
+
+  test('keep the footer usage without a notice when the footer asked for it', () => {
+    const tokens = { input: 1200, output: 300, cacheRead: 0, cacheWrite: 0, total: 1500 }
+    const data = { sessionId: 's1', userMessages: 1, assistantMessages: 1, toolCalls: 0, tokens, cost: 0 }
+    feed({ type: 'response', id: 'usage', command: 'get_session_stats', success: true, data })
+    expect(tab.stats).toEqual(data as never)
+    expect(tab.items).toEqual([])
+  })
+
+  test('mark usage stale at the end of a run, and take auto-compaction from the state', () => {
+    feed(
+      { type: 'agent_start' },
+      { type: 'agent_end' },
+      { type: 'response', command: 'get_state', success: true, data: { autoCompactionEnabled: false } },
+    )
+    expect(tab.statsStale).toBe(true)
+    expect(tab.autoCompaction).toBe(false)
+  })
+
+  test('show compaction while it runs, then how it ended', () => {
+    feed({ type: 'compaction_start', reason: 'threshold' })
+    expect(tab.activity()).toBe('Auto-compacting…')
+
+    feed({ type: 'compaction_end', reason: 'threshold', result: { tokensBefore: 150_000 }, aborted: false })
+    feed({ type: 'compaction_start', reason: 'manual' })
+    feed({ type: 'compaction_end', reason: 'manual', result: null, aborted: true })
+    feed({ type: 'compaction_start', reason: 'manual' })
+    feed(
+      {
+        type: 'compaction_end',
+        reason: 'manual',
+        result: null,
+        aborted: false,
+        errorMessage: 'Compaction failed: quota',
+      },
+      { type: 'response', command: 'compact', success: false, error: 'quota' },
+      { type: 'response', command: 'compact', success: false, error: 'No model' },
+    )
+    expect(tab.activity()).toBeNull()
+    expect(tab.items).toEqual([
+      { kind: 'notice', text: 'Compacted from 150K tokens.' },
+      { kind: 'notice', text: 'Compaction cancelled.' },
+      { kind: 'error', text: 'Compaction failed: quota' },
+      { kind: 'error', text: 'No model' },
+    ])
+  })
+
+  test('show a retry until it ends, and its final failure unless cancelled', () => {
+    feed({ type: 'auto_retry_start', attempt: 1, maxAttempts: 3, delayMs: 60_000, errorMessage: '529' })
+    expect(tab.activity()).toMatch(/^Retrying \(1\/3\) in (59|60)s…$/)
+
+    feed({ type: 'auto_retry_end', success: false, attempt: 1, finalError: 'Retry cancelled' })
+    feed({ type: 'auto_retry_end', success: false, attempt: 3, finalError: '529 overloaded' })
+    expect(tab.activity()).toBeNull()
+    expect(tab.items).toEqual([{ kind: 'error', text: 'Retry failed after 3 attempts: 529 overloaded' }])
+  })
+
+  test('report an exhausted fallback chain and an account failover', () => {
+    feed(
+      {
+        type: 'retry_fallback_exhausted',
+        chainKey: 'p/a',
+        lastError: 'Connection error.',
+        failures: [
+          { model: 'p/a', reason: 'billing', error: 'out of usage' },
+          { model: 'q/b', reason: 'transient', error: 'Connection error.' },
+        ],
+      },
+      { type: 'account_failover', provider: 'anthropic', from: 'work', to: 'home', reason: 'rate_limit' },
+    )
+    expect(tab.items).toEqual([
+      {
+        kind: 'error',
+        text: 'Fallback chain exhausted · p/a\np/a: out of usage\nthen q/b: Connection error.',
+      },
+      { kind: 'notice', text: 'anthropic: switched account work → home (rate_limit).' },
     ])
   })
 

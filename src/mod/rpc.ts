@@ -126,7 +126,7 @@ export type Event =
   | { type: 'extension_ui_response'; id: string; uiRequestId?: string }
   | { type: 'response'; command: 'get_messages'; success: true; data: { messages: StoredMessage[] } }
   | { type: 'response'; command: 'get_commands'; success: true; data: { commands: SlashCommand[] } }
-  | { type: 'response'; command: 'get_session_stats'; success: true; data: SessionStats }
+  | { type: 'response'; id?: string; command: 'get_session_stats'; success: true; data: SessionStats }
   | {
       type: 'response'
       command: 'get_state'
@@ -139,6 +139,8 @@ export type Event =
         ordered?: QueuedInput[]
         steeringMode?: QueueMode
         followUpMode?: QueueMode
+        autoCompactionEnabled: boolean
+        isCompacting: boolean
       }
     }
   | { type: 'response'; command: 'get_available_models'; success: true; data: { models: Model[] } }
@@ -173,6 +175,9 @@ export type Event =
         | 'resume_session'
         | 'new_session'
         | 'compact'
+        | 'abort_compaction'
+        | 'set_auto_compaction'
+        | 'abort_retry'
         | 'set_session_name'
         | 'reload'
         | 'set_model'
@@ -204,6 +209,19 @@ export type Event =
   | { type: 'service_tier_changed'; fastMode: boolean }
   // Sent only because the bridge advertises `extension_events`; the tab reads `job_widget_state` (jobs.ts).
   | { type: 'extension_event'; name: string; data?: unknown }
+  | { type: 'compaction_start'; reason: CompactionReason }
+  | {
+      type: 'compaction_end'
+      reason: CompactionReason
+      result: { tokensBefore: number } | null
+      aborted: boolean
+      errorMessage?: string
+    }
+  | { type: 'auto_retry_start'; attempt: number; maxAttempts: number; delayMs: number; errorMessage: string }
+  | { type: 'auto_retry_end'; success: boolean; attempt: number; finalError?: string }
+  | { type: 'retry_fallback_exhausted'; chainKey: string; lastError: string; failures?: FallbackFailure[] }
+  // rpc-session-event-types.d.ts RpcAccountFailoverEvent: the provider moved this session to another account.
+  | { type: 'account_failover'; provider: string; from: string; to: string; reason: string }
   | UiRequest
   | AuthEvent
 
@@ -284,6 +302,9 @@ export type AuthCommand =
   | { type: 'account_remove'; provider: string; name: string }
   | { type: 'set_project_trust'; choice: string; expectedCwd: string }
 
+export type CompactionReason = 'manual' | 'threshold' | 'overflow'
+export type FallbackFailure = { model: string; reason: string; error: string }
+
 // omo's list of what a prompt can invoke: extension commands (`/goal`) and skills (`$skill:name`).
 export interface SlashCommand {
   name: string
@@ -299,6 +320,9 @@ export interface SessionStats {
   toolCalls: number
   tokens: { input: number; output: number; cacheRead: number; cacheWrite: number; total: number }
   cost: number
+  costUnknown?: true
+  // Omitted without a model or context window; tokens and percent are null just after a compaction.
+  contextUsage?: { tokens: number | null; contextWindow: number; percent: number | null }
 }
 
 export type AnswerResponse =
@@ -313,7 +337,8 @@ export type Command =
   | { type: 'dequeue_message'; queuedId: string; expectedRevision: number }
   | { type: 'edit_queued_message'; id: string; queuedId: string; text: string; expectedRevision: number }
   | { type: 'set_steering_mode' | 'set_follow_up_mode'; mode: QueueMode }
-  | { type: 'abort' | 'new_session' | 'reload' }
+  | { type: 'abort' | 'new_session' | 'reload' | 'abort_compaction' | 'abort_retry' }
+  | { type: 'set_auto_compaction'; enabled: boolean }
   | {
       type:
         | 'get_messages'
