@@ -144,6 +144,8 @@ async function tuiToGui(pane: string, terminal: string) {
 }
 
 // With the shell the GUI replaced still around, the TUI runs inside it, so quitting omo lands back at its prompt.
+// Without it, a new shell runs the TUI and stays after omo exits: a terminal that ended with omo would take its pane,
+// and a lone pane's tab, with it when `homo gui` stops omo, leaving the GUI nowhere to open.
 async function guiToTui(pane: string, key: string, cwd: string, shell?: string) {
   await stopBridge(key)
   if (shell && (await live(shell))) {
@@ -151,8 +153,9 @@ async function guiToTui(pane: string, key: string, cwd: string, shell?: string) 
     await Bun.$`${HC} send ${shell} ${`omo --session-id ${shellQuote(key)}`}`.quiet()
     return
   }
-  const command = `cd ${shellQuote(cwd)} && exec omo --session-id ${shellQuote(key)}`
-  await replacePane(pane, { argv: [process.env.SHELL ?? '/bin/zsh', '-lic', command] })
+  const login = process.env.SHELL ?? '/bin/zsh'
+  const command = `cd ${shellQuote(cwd)} && omo --session-id ${shellQuote(key)}; exec ${shellQuote(login)} -li`
+  await replacePane(pane, { argv: [login, '-lic', command] })
 }
 
 async function live(terminal: string): Promise<boolean> {
