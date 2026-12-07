@@ -14,8 +14,15 @@ const outsideHerdr = (names: string[]) =>
   )
 let bindings: { section: string; keys: string; action: string }[] = []
 let ran: [string, unknown][] = []
+let paneList: object[] = []
+let tabList: object[] = []
+let store: Record<string, unknown> = {}
 mock.module('herdr', () => ({
-  ...outsideHerdr(['checking', 'exec', 'home', 'nextCommand', 'panes', 'props', 'setShared', 'shared', 'theme']),
+  ...outsideHerdr(['checking', 'exec', 'home', 'nextCommand', 'props', 'theme']),
+  panes: () => paneList,
+  spaces: () => [{ tabs: tabList }],
+  shared: (key: string) => store[key],
+  setShared: (key: string, value: unknown) => (store[key] = value),
   keys: () => bindings,
   commands: () => [
     { name: 'agent.next', args: [] },
@@ -41,6 +48,9 @@ beforeEach(() => {
   typed = ''
   bindings = []
   ran = []
+  paneList = []
+  tabList = []
+  store = {}
   tab.socket = { write: (line: string) => sent.push(JSON.parse(line)) } as never
   tab.input = {
     value: () => typed,
@@ -268,6 +278,61 @@ describe('Herdr keys', () => {
     bindings = [{ section: 'global', keys: 'cmd-[', action: 'other-mod.thing' }]
     expect([...press('cmd-['), ...press('cmd-]')]).toEqual(['on', 'on'])
     expect(ran).toEqual([])
+  })
+})
+
+describe('tab name', () => {
+  beforeEach(() => {
+    tab.cwd = '/path/to/project'
+    tab.ownPane = 'p1'
+    paneList = [{ pane: 'p1', tab: 'tb1', terminal: null, mod: 'omo' }]
+  })
+
+  test('follows the title omo gives its terminal', () => {
+    expect(tab.terminalTitle()).toBe('OmO - project')
+    feed({ type: 'session_info_changed', name: 'release prep' })
+    expect(tab.terminalTitle()).toBe('OmO - release prep - project')
+    feed({ type: 'extension_ui_request', id: 'x1', method: 'setTitle', title: 'custom' })
+    expect(tab.terminalTitle()).toBe('custom')
+    const question = { id: 'a', header: 'Approach', question: 'Which?', options: [], multiSelect: false }
+    feed({ type: 'extension_ui_request', id: 'q1', method: 'question', questions: [question] })
+    expect(tab.terminalTitle()).toBe('? Approach')
+    feed({ type: 'tool_execution_start', toolCallId: 't1', toolName: 'bash', args: { command: 'ls\n-la' } })
+    expect(tab.terminalTitle()).toBe('OmO - Running bash: ls -la')
+    feed({ type: 'tool_execution_end', toolCallId: 't1' })
+    expect(tab.terminalTitle()).toBe('? Approach')
+  })
+
+  test('names the tab it leads while the name is unset or its own', () => {
+    tabList = [{ id: 'tb1', name: '1', named: false }]
+    tab.syncTabName()
+    expect(ran).toEqual([['tab.rename', { id: 'tb1', name: 'OmO - project' }]])
+
+    tabList = [{ id: 'tb1', name: 'OmO - project', named: true }]
+    feed({ type: 'session_info_changed', name: 'release prep' })
+    tab.syncTabName()
+    expect(ran.at(-1)).toEqual(['tab.rename', { id: 'tb1', name: 'OmO - release prep - project' }])
+
+    ran = []
+    tabList = [{ id: 'tb1', name: 'mine', named: true }]
+    tab.syncTabName()
+    tab.releaseTabName('p1')
+    expect(ran).toEqual([])
+  })
+
+  test('leaves the tab to an agent leading it', () => {
+    paneList = [{ pane: 'p0', tab: 'tb1', terminal: 't1', program: { agent: true } }, ...paneList]
+    tabList = [{ id: 'tb1', name: '1', named: false }]
+    tab.syncTabName()
+    expect(ran).toEqual([])
+  })
+
+  test('hands its name back on leaving', () => {
+    tabList = [{ id: 'tb1', name: '1', named: false }]
+    tab.syncTabName()
+    tabList = [{ id: 'tb1', name: 'OmO - project', named: true }]
+    tab.releaseTabName('p1')
+    expect(ran.at(-1)).toEqual(['tab.rename', { id: 'tb1', name: '' }])
   })
 })
 

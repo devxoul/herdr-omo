@@ -9,7 +9,21 @@ import type { Socket } from 'net'
 import { h_flex, ScrollHandle, Textarea, TextareaState, TextView, v_flex } from 'gpui-base'
 import { div, View } from 'gpui-kit'
 import type { AsyncContext, ClickEvent, Context, Element, KeyEvent, NativeElement } from 'gpui-kit'
-import { checking, commands, exec, home, keys, nextCommand, panes, props, run, setShared, shared, theme } from 'herdr'
+import {
+  checking,
+  commands,
+  exec,
+  home,
+  keys,
+  nextCommand,
+  panes,
+  props,
+  run,
+  setShared,
+  shared,
+  spaces,
+  theme,
+} from 'herdr'
 
 import { textOf } from './rpc'
 import type { AnswerResponse, Ask, Command, Content, Event, SessionStats, SlashCommand, StoredMessage } from './rpc'
@@ -18,6 +32,10 @@ const RECOMMENDED = /\s*\(recommended\)\s*/i
 // Shared state: session key -> its GUI pane, and pane -> the folder its session works in (read by neo-new-menu).
 const PANES = 'omo.panes'
 const FOLDERS = 'omo.cwd'
+// Tab -> the name this mod gave it, so a reloaded copy still tells its own name from one someone else gave.
+const TAB_NAMES = 'omo.tab-names'
+// omo's name in its TUI's terminal title.
+const APP_TITLE = 'OmO'
 // The textarea's own chords (gpui-base's Input keymap, those with a modifier). Its bindings sit deeper than Herdr's
 // keys.json, so while it has the keyboard it takes any of these Herdr also binds (cmd-] indents instead of agent.next,
 // cmd-shift-up selects instead of space.prev). The composer binds Herdr's ones back, deeper still.
@@ -72,6 +90,10 @@ export default class OmoTab extends View {
   ownPane: string | null = null
   paneFocused = false
   herdrKeys: string[] = []
+  sessionName: string | null = null
+  extensionTitle: string | null = null
+  toolTitle: string | null = null
+  runningTools = new Map<string, string>()
 
   init(_props: unknown, cx: AsyncContext) {
     this.key = props()?.key ?? 'scratch'
@@ -107,7 +129,10 @@ export default class OmoTab extends View {
     }
     focusIfShown()
     cx.timer.after(600, focusIfShown)
-    cx.timer.every(200, () => this.followPaneFocus())
+    cx.timer.every(200, () => {
+      this.followPaneFocus()
+      this.syncTabName()
+    })
     cx.spawn(async () => {
       for (;;) this.command(await nextCommand())
     })
@@ -181,6 +206,7 @@ export default class OmoTab extends View {
         this.reset()
         this.connection = 'connected'
         this.send({ type: 'get_commands', id: 'commands' })
+        this.send({ type: 'get_state', id: 'state' })
         cx.notify()
         await this.readLoop(cx)
         this.connection = 'reconnecting'
@@ -203,6 +229,10 @@ export default class OmoTab extends View {
     this.assistant = null
     this.ask = null
     this.busy = false
+    this.sessionName = null
+    this.extensionTitle = null
+    this.toolTitle = null
+    this.runningTools = new Map()
   }
 
   // `homo ensure` owns the bridge: it reuses a live one or starts one under herdr-core.
@@ -273,10 +303,16 @@ export default class OmoTab extends View {
         break
       case 'tool_execution_start':
         this.addTool(msg.toolCallId, msg.toolName, msg.args)
+        this.toolTitle = toolLabel(msg.toolName, msg.args)
+        this.runningTools.set(msg.toolCallId, toolLabel(msg.toolName, msg.args))
         break
       case 'tool_execution_end':
         this.finishTool(msg.toolCallId, msg.isError, msg.result?.content)
         if (this.ask?.toolCallId === msg.toolCallId) this.ask = null
+        if (this.runningTools.delete(msg.toolCallId)) this.toolTitle = this.runningTools.values().next().value ?? null
+        break
+      case 'session_info_changed':
+        this.sessionName = msg.name ?? null
         break
       case 'agent_start':
         this.busy = true
@@ -294,6 +330,7 @@ export default class OmoTab extends View {
           this.ask = msg
           this.picked = {}
         } else if (msg.method === 'notify') this.items.push({ kind: 'notice', text: msg.message })
+        else if (msg.method === 'setTitle') this.extensionTitle = msg.title || null
         break
       // The bridge replays what this tab sent too, so an answered question stays answered after a reload.
       case 'extension_ui_response':
@@ -305,6 +342,7 @@ export default class OmoTab extends View {
       case 'response':
         if (msg.command === 'get_messages' && msg.success) this.loadMessages(msg.data.messages)
         else if (msg.command === 'get_commands' && msg.success) this.commands = msg.data.commands
+        else if (msg.command === 'get_state' && msg.success) this.sessionName = msg.data.sessionName ?? null
         else if (msg.command === 'get_session_stats' && msg.success)
           this.items.push({ kind: 'notice', text: describeStats(msg.data) })
         else if (msg.command === 'new_session' && msg.success) this.send({ type: 'get_messages', id: 'history' })
@@ -352,12 +390,54 @@ export default class OmoTab extends View {
     if (tool) Object.assign(tool, { done: true, error: Boolean(isError), result: textOf(content) })
   }
 
+  // The title omo's TUI gives its terminal, layer over layer: a running tool, a pending question, an extension's
+  // setTitle, else the session and its folder.
+  terminalTitle() {
+    const question = this.ask?.method === 'question' ? this.ask.questions[0]?.header : undefined
+    const folder = this.cwd.replace(/\/+$/, '').split('/').at(-1) || this.cwd
+    if (this.toolTitle) return `${APP_TITLE} - ${this.toolTitle}`
+    if (question !== undefined) return `? ${question}`
+    if (this.extensionTitle) return this.extensionTitle
+    return this.sessionName ? `${APP_TITLE} - ${this.sessionName} - ${folder}` : `${APP_TITLE} - ${folder}`
+  }
+
+  // Herdr's tab bar shows an unnamed tab by its lead agent's terminal title, which is how an omo TUI names its tab. A
+  // mod pane has no terminal title, so this names the tab instead, and only while it leads the tab and the tab is
+  // unnamed or still holds the name this mod gave it: a name someone else gives wins until they clear it.
+  syncTabName() {
+    const all = panes()
+    const pane = all.find((p) => p.pane === this.ownPane)
+    if (!pane || this.switching) return
+    const lead = all.find((p) => p.tab === pane.tab && (p.pane === pane.pane || (p.terminal && p.program.agent)))
+    const tabs = spaces().flatMap((s) => s.tabs)
+    const tab = tabs.find((t) => t.id === pane.tab)
+    const ours = (shared(TAB_NAMES) ?? {}) as Record<string, string>
+    if (lead !== pane || !tab || (tab.named && tab.name !== ours[tab.id])) return
+    const title = this.terminalTitle()
+    if (tab.name === title) return
+    run('tab.rename', { id: tab.id, name: title })
+    const live = new Set(tabs.map((t) => t.id))
+    setShared(TAB_NAMES, { ...Object.fromEntries(Object.entries(ours).filter(([t]) => live.has(t))), [tab.id]: title })
+  }
+
+  // Gives the tab back its automatic name, so the TUI taking over names it again and the returning shell's old name
+  // comes back (cli.ts restoreShell).
+  releaseTabName(pane: string) {
+    const id = panes().find((p) => p.pane === pane)?.tab
+    const tab = spaces()
+      .flatMap((s) => s.tabs)
+      .find((t) => t.id === id)
+    const ours = (shared(TAB_NAMES) ?? {}) as Record<string, string>
+    if (tab?.named && tab.name === ours[tab.id]) run('tab.rename', { id: tab.id, name: '' })
+  }
+
   // Leaves the GUI for a terminal in the same spot (cli.ts `tui` / `shell`): an omo TUI on this session, or the shell
   // `homo` replaced. The click focused this pane, which is how the view learns its own pane id.
   leave(to: 'tui' | 'shell', cx: Context) {
     const pane = focusedOmoPane()
     if (!pane || this.switching) return
     this.switching = true
+    this.releaseTabName(pane)
     cx.notify()
     cx.spawn(async (cx) => {
       const shell = this.shell ? ['--shell', this.shell] : []
@@ -930,6 +1010,19 @@ function chord(keys: string): string {
   const parts = keys.split(/-(?!$)/)
   const key = parts.pop()!
   return [...parts.sort(), key].join('-')
+}
+
+// How omo's TUI names a running tool in its terminal title (formatActiveToolWorkingLabel).
+function toolLabel(name: string, args: Record<string, unknown> | undefined): string {
+  const plain = (s: string) =>
+    Array.from(s, (c) => (c < ' ' || c === '\u007f' ? ' ' : c))
+      .join('')
+      .replace(/\s+/g, ' ')
+      .trim()
+  const detail = typeof args?.command === 'string' ? plain(args.command) : ''
+  const label = `Running ${plain(name) || 'tool'}${detail ? `: ${detail}` : ''}`
+  const chars = Array.from(label)
+  return chars.length <= 80 ? label : `${chars.slice(0, 77).join('')}...`
 }
 
 function keyAction(keystroke: string): string {

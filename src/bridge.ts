@@ -18,7 +18,8 @@ const history: string[] = []
 const pending = new Map<Socket<undefined>, string>()
 
 const omoBin = Bun.which('omo') ?? `${home}/.bun/bin/omo`
-const omo = Bun.spawn([omoBin, '--mode', 'rpc', '--session-id', key], {
+// Titled like an interactive session, which omo does only for interactive launches unless asked.
+const omo = Bun.spawn([omoBin, '--mode', 'rpc', '--auto-title-sessions', '--session-id', key], {
   cwd,
   env: { ...process.env, OMO_TAB_BRIDGE: '1' },
   stdin: 'pipe',

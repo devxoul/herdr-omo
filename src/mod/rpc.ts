@@ -17,7 +17,8 @@ export type UiRequest = { type: 'extension_ui_request'; id: string; toolCallId?:
   | { method: 'confirm'; title: string; message: string }
   | { method: 'input'; title: string; placeholder?: string }
   | { method: 'notify'; message: string }
-  | { method: 'setStatus' | 'setWidget' | 'setTitle' | 'set_editor_text' | 'editor' | 'custom_unsupported' }
+  | { method: 'setTitle'; title: string }
+  | { method: 'setStatus' | 'setWidget' | 'set_editor_text' | 'editor' | 'custom_unsupported' }
 )
 
 export type Ask = Extract<UiRequest, { method: 'question' | 'select' | 'confirm' | 'input' }>
@@ -56,10 +57,12 @@ export type Event =
   | { type: 'tool_execution_start'; toolCallId: string; toolName: string; args?: Record<string, unknown> }
   | { type: 'tool_execution_end'; toolCallId: string; isError?: boolean; result?: { content?: Content } }
   | { type: 'agent_start' | 'agent_end' }
+  | { type: 'session_info_changed'; name?: string }
   | { type: 'extension_ui_response'; id: string; uiRequestId?: string }
   | { type: 'response'; command: 'get_messages'; success: true; data: { messages: StoredMessage[] } }
   | { type: 'response'; command: 'get_commands'; success: true; data: { commands: SlashCommand[] } }
   | { type: 'response'; command: 'get_session_stats'; success: true; data: SessionStats }
+  | { type: 'response'; command: 'get_state'; success: true; data: { sessionName?: string } }
   | {
       type: 'response'
       command:
@@ -75,7 +78,12 @@ export type Event =
       success: boolean
       error?: string
     }
-  | { type: 'response'; command: 'get_messages' | 'get_commands' | 'get_session_stats'; success: false; error?: string }
+  | {
+      type: 'response'
+      command: 'get_messages' | 'get_commands' | 'get_session_stats' | 'get_state'
+      success: false
+      error?: string
+    }
   | { type: 'commands_changed'; commands: SlashCommand[] }
   | UiRequest
 
@@ -105,7 +113,7 @@ export type AnswerResponse =
 export type Command =
   | { type: 'prompt' | 'steer'; message: string }
   | { type: 'abort' | 'new_session' | 'reload' }
-  | { type: 'get_messages' | 'get_commands' | 'get_session_stats'; id: string }
+  | { type: 'get_messages' | 'get_commands' | 'get_session_stats' | 'get_state'; id: string }
   | { type: 'compact'; customInstructions?: string }
   | { type: 'set_session_name'; name: string }
   | ({ type: 'extension_ui_response'; id: string } & AnswerResponse)
