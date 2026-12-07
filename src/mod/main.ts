@@ -31,6 +31,7 @@ import { glyphOf, inlineRuns, wrapRuns } from './inline'
 import type { Measure, Run } from './inline'
 import { markdownBlocks } from './markdown'
 import type { MarkdownBlock } from './markdown'
+import { findModel, matchLevels, matchModels, pickerOf } from './models'
 import { textOf, THEME_STATUS } from './rpc'
 import type {
   AnswerResponse,
@@ -38,10 +39,12 @@ import type {
   Command,
   Content,
   Event,
+  Model,
   OmoTheme,
   SessionStats,
   SlashCommand,
   StoredMessage,
+  ThinkingLevel,
 } from './rpc'
 import { columnAt, lineRange, ordered, selectedText, sliceRuns, wordAt } from './selection'
 import type { Line, Pos } from './selection'
@@ -65,6 +68,16 @@ const TEXTAREA_KEYS = (
   'ctrl-cmd-space cmd-a cmd-c cmd-x cmd-v cmd-z cmd-shift-z cmd-. cmd-f cmd-shift-f'
 ).split(' ')
 const COPY = 'cmd-c'
+// omo's TUI chords for the model and thinking level (app.model.select, app.model.cycleForward and cycleBackward,
+// app.thinking.cycle), bound in the composer unless keys.json gives them to Herdr.
+const MODEL_KEYS: Record<string, string> = {
+  'ctrl-l': 'select-model',
+  'ctrl-p': 'next-model',
+  'ctrl-shift-p': 'previous-model',
+  'shift-tab': 'cycle-thinking',
+}
+// The provider whose models fast mode (the priority service tier) applies to; omo refuses it for any other.
+const FAST_PROVIDER = 'chatgpt-subscription'
 
 // theme() resolves every name to a hex color but is typed as plain strings.
 type Theme = Record<string, `#${string}`>
@@ -100,6 +113,8 @@ type Item =
   | { kind: 'user' | 'error' | 'notice'; text: string }
   | { kind: 'assistant'; blocks: (Block | undefined)[] }
   | Tool
+// A line of the menu over the composer: a command to complete, or a model or thinking level to pick.
+type MenuRow = { label: string; detail?: string; current?: boolean; pick: (cx: Context) => void }
 
 export default class OmoTab extends View {
   key!: string
@@ -111,6 +126,16 @@ export default class OmoTab extends View {
   picked: Record<string, string[]> = {}
   busy = false
   model: string | null = null
+  provider: string | null = null
+  reasoning = false
+  thinkingLevel: ThinkingLevel | null = null
+  fastMode = false
+  models: Model[] = []
+  thinkingLevels: ThinkingLevel[] = []
+  // The picker the composer shows (models.ts), so each opening asks omo for its list afresh.
+  picker: 'model' | 'thinking' | null = null
+  // What the composer held when a picker took it over, put back once the picker is done.
+  draft: string | null = null
   connection: 'connecting' | 'connected' | 'reconnecting' | 'failed' = 'connecting'
   failure: string | null = null
   expanded = new Set<string>()
@@ -131,6 +156,7 @@ export default class OmoTab extends View {
   ownPane: string | null = null
   paneFocused = false
   herdrKeys: string[] = []
+  modelKeys: string[] = []
   sessionName: string | null = null
   extensionTitle: string | null = null
   toolTitle: string | null = null
@@ -186,6 +212,7 @@ export default class OmoTab extends View {
     this.input.on('change', (_e, cx) => {
       this.menuAt = 0
       this.menuDismissed = false
+      this.refreshPicker()
       cx.notify()
     })
     for (const event of ['focus', 'blur'] as const)
@@ -216,8 +243,11 @@ export default class OmoTab extends View {
       this.scrolled(cx)
       this.syncTabName()
     })
-    cx.spawn(async () => {
-      for (;;) this.command(await nextCommand())
+    cx.spawn(async (cx) => {
+      for (;;) {
+        this.command(await nextCommand())
+        cx.notify()
+      }
     })
   }
 
@@ -226,21 +256,36 @@ export default class OmoTab extends View {
     // keys.json `mod:omo` sends cmd+t here: a new tab in this session's folder. Every copy hears it; the one holding
     // the keyboard answers.
     else if (command === 'new-tab' && this.inputFocused) run('tab.new', { folder: this.cwd })
+    // The model commands, which keys.json `mod:omo` can bind like the TUI's chords (MODEL_KEYS).
+    else if (this.inputFocused) this.modelCommand(command)
+  }
+
+  modelCommand(command: string) {
+    if (command === 'select-model') this.openPicker('model')
+    else if (command === 'next-model' || command === 'previous-model')
+      this.send({ type: 'cycle_model', direction: command === 'next-model' ? 'forward' : 'backward' })
+    else if (command === 'cycle-thinking') this.send({ type: 'cycle_thinking_level' })
+    else if (command === 'toggle-fast') this.send({ type: 'set_fast_mode', enabled: !this.fastMode })
   }
 
   // Binds the textarea's chords that keys.json also binds, in the composer, so they reach herdrKey before the
   // textarea. Bindings are app-wide and outlive this copy; actions are named by TEXTAREA_KEYS index so every copy's
-  // agree, and herdrKey reads keys.json again on each press.
+  // agree, and herdrKey reads keys.json again on each press. omo's model chords go there too, where Herdr has none.
   bindHerdrKeys(cx: AsyncContext) {
     const bound = new Set(herdrBindings().map((b) => chord(b.keys)))
     this.herdrKeys = TEXTAREA_KEYS.filter((k) => k !== COPY && bound.has(chord(k)))
-    cx.bind_keys(
-      [...this.herdrKeys, COPY].map((keystroke) => ({
-        keystroke,
-        action: keyAction(keystroke),
-        context: 'OmoComposer > Input',
-      })),
-    )
+    this.modelKeys = Object.keys(MODEL_KEYS).filter((k) => !bound.has(chord(k)))
+    const context = 'OmoComposer > Input'
+    cx.bind_keys([
+      ...[...this.herdrKeys, COPY].map((keystroke) => ({ keystroke, action: keyAction(keystroke), context })),
+      ...this.modelKeys.map((keystroke) => ({ keystroke, action: modelAction(keystroke), context })),
+    ])
+  }
+
+  modelKey(keystroke: string, cx: Context) {
+    this.modelCommand(MODEL_KEYS[keystroke]!)
+    cx.stop_propagation()
+    cx.notify()
   }
 
   // cmd-c copies the transcript selection unless the input has one of its own; otherwise it goes on as any Herdr key.
@@ -579,11 +624,35 @@ export default class OmoTab extends View {
       case 'commands_changed':
         this.commands = msg.commands
         break
+      case 'model_changed':
+        this.setModel(msg.model, msg.thinkingLevel)
+        break
+      case 'thinking_level_changed':
+        this.thinkingLevel = msg.level
+        break
+      case 'service_tier_changed':
+        this.fastMode = msg.fastMode
+        break
       case 'response':
         if (msg.command === 'get_messages' && msg.success) this.loadMessages(msg.data.messages)
         else if (msg.command === 'get_commands' && msg.success) this.commands = msg.data.commands
-        else if (msg.command === 'get_state' && msg.success) this.sessionName = msg.data.sessionName ?? null
-        else if (msg.command === 'get_session_stats' && msg.success)
+        else if (msg.command === 'get_state' && msg.success) {
+          this.sessionName = msg.data.sessionName ?? null
+          if (msg.data.model) this.setModel(msg.data.model, msg.data.thinkingLevel)
+          this.fastMode = msg.data.fastMode ?? false
+        } else if (msg.command === 'get_available_models' && msg.success) this.models = msg.data.models
+        else if (msg.command === 'get_available_thinking_levels' && msg.success) this.thinkingLevels = msg.data.levels
+        else if (msg.command === 'cycle_model' && msg.success) {
+          if (msg.data) this.setModel(msg.data.model, msg.data.thinkingLevel)
+          else
+            this.items.push({
+              kind: 'notice',
+              text: 'Fewer than two favorite models to cycle through. Set them with /favorite-models in the TUI.',
+            })
+        } else if (msg.command === 'cycle_thinking_level' && msg.success) {
+          if (msg.data) this.thinkingLevel = msg.data.level
+          else this.items.push({ kind: 'notice', text: 'Current model does not support thinking.' })
+        } else if (msg.command === 'get_session_stats' && msg.success)
           this.items.push({ kind: 'notice', text: describeStats(msg.data) })
         else if (msg.command === 'new_session' && msg.success) this.send({ type: 'get_messages', id: 'history' })
         else if (msg.command === 'compact' && msg.success)
@@ -592,6 +661,13 @@ export default class OmoTab extends View {
           this.items.push({ kind: 'error', text: explainFailure(msg.error ?? `${msg.command} failed`) })
         break
     }
+  }
+
+  setModel(model: Model, thinkingLevel: ThinkingLevel) {
+    this.model = model.id
+    this.provider = model.provider
+    this.reasoning = model.reasoning === true
+    this.thinkingLevel = thinkingLevel
   }
 
   // The session's past, as omo stored it: what a session handed over from the TUI already holds.
@@ -714,9 +790,12 @@ export default class OmoTab extends View {
   submit(cx: Context) {
     const message = this.input.value().trim()
     if (!message || !this.socket) return
+    const option = this.pickerRows()[this.menuAt]
+    if (option) return option.pick(cx)
     // Enter on a half-typed command picks the highlighted one rather than sending what was typed.
     const picked = this.menu()[this.menuAt]
     if (picked && invocation(picked) !== message) return this.complete(picked, cx)
+    if (!pickerOf(`${message} `)) this.draft = null
     this.input.set_value('')
     this.pinned = true
     if (this.ask?.method === 'input') this.answer({ value: message }, cx)
@@ -749,9 +828,90 @@ export default class OmoTab extends View {
         this.send({ type: 'reload' })
         this.items.push({ kind: 'notice', text: 'Reloading extensions, skills and prompts…' })
         return true
+      case 'model': {
+        const model = findModel(this.models, args)
+        const slash = args.indexOf('/')
+        if (!args) this.openPicker('model')
+        else if (model) this.switchModel(model.provider, model.id)
+        // omo may offer a model this tab hasn't listed yet; it answers model_not_found if not.
+        else if (slash > 0) this.switchModel(args.slice(0, slash), args.slice(slash + 1))
+        else this.items.push({ kind: 'notice', text: `No model matches "${args}".` })
+        return true
+      }
+      case 'thinking':
+        if (args) this.send({ type: 'set_thinking_level', level: args, scope: 'turn' })
+        else this.openPicker('thinking')
+        return true
       default:
         return false
     }
+  }
+
+  switchModel(provider: string, modelId: string) {
+    this.send({ type: 'set_model', provider, modelId, scope: 'session' })
+  }
+
+  // The composer becomes the picker's search field; what it held comes back once a pick is made or Escape closes it.
+  openPicker(kind: 'model' | 'thinking') {
+    const typed = this.input.value()
+    if (!pickerOf(typed) && (typed || this.draft === null)) this.draft = typed
+    this.setInput(`/${kind} `)
+  }
+
+  closePicker() {
+    this.setInput(this.draft ?? '')
+    this.draft = null
+  }
+
+  setInput(text: string) {
+    this.input.set_value(text)
+    this.input.set_selected_range({ start: text.length, end: text.length })
+    this.menuAt = 0
+    this.menuDismissed = false
+    this.refreshPicker()
+    this.input.focus()
+  }
+
+  refreshPicker() {
+    const kind = pickerOf(this.input.value())?.kind ?? null
+    if (kind === this.picker) return
+    this.picker = kind
+    if (kind === 'model') this.send({ type: 'get_available_models', id: 'models' })
+    else if (kind === 'thinking') this.send({ type: 'get_available_thinking_levels', id: 'thinking-levels' })
+  }
+
+  pickerRows(): MenuRow[] {
+    const picker = this.menuDismissed ? null : pickerOf(this.input.value())
+    const pick = (command: Command) => (cx: Context) => {
+      this.send(command)
+      this.closePicker()
+      cx.notify()
+    }
+    if (picker?.kind === 'model')
+      return matchModels(this.models, picker.query)
+        .slice(0, 8)
+        .map((m) => ({
+          label: m.id,
+          detail: m.name && m.name !== m.id ? `${m.provider} · ${m.name}` : m.provider,
+          current: m.provider === this.provider && m.id === this.model,
+          pick: pick({ type: 'set_model', provider: m.provider, modelId: m.id, scope: 'session' }),
+        }))
+    if (picker?.kind === 'thinking')
+      return matchLevels(this.thinkingLevels, picker.query).map((level) => ({
+        label: level,
+        current: level === this.thinkingLevel,
+        pick: pick({ type: 'set_thinking_level', level, scope: 'turn' }),
+      }))
+    return []
+  }
+
+  menuRows(): MenuRow[] {
+    const commands = this.menu().map((c) => ({
+      label: invocation(c),
+      detail: c.description,
+      pick: (cx: Context) => this.complete(c, cx),
+    }))
+    return [...this.pickerRows(), ...commands]
   }
 
   // What the command menu offers for the text typed so far: only while it is a single /word or $word.
@@ -775,11 +935,13 @@ export default class OmoTab extends View {
   }
 
   menuKey(e: KeyEvent, cx: Context) {
-    const items = this.menu()
-    if (!items.length) return
-    if (e.key === 'down') this.menuAt = (this.menuAt + 1) % items.length
+    const items = this.menuRows()
+    // A picker is open from the moment it takes the composer, before omo's list arrives.
+    if (e.key === 'escape' && this.picker) this.closePicker()
+    else if (!items.length) return
+    else if (e.key === 'down') this.menuAt = (this.menuAt + 1) % items.length
     else if (e.key === 'up') this.menuAt = (this.menuAt + items.length - 1) % items.length
-    else if (e.key === 'tab') this.complete(items[this.menuAt] ?? items[0]!, cx)
+    else if (e.key === 'tab') (items[this.menuAt] ?? items[0]!).pick(cx)
     else if (e.key === 'escape') this.menuDismissed = true
     else return
     cx.stop_propagation()
@@ -1335,12 +1497,15 @@ export default class OmoTab extends View {
   }
 
   composer(t: Theme) {
-    const items = this.menu()
-    const composer = this.herdrKeys.reduce(
-      (el, k) => el.on_action(keyAction(k), (_e, cx) => this.herdrKey(k, cx)),
-      v_flex()
-        .key_context('OmoComposer')
-        .on_action(keyAction(COPY), (_e, cx) => this.copy(cx)),
+    const items = this.menuRows()
+    const composer = this.modelKeys.reduce(
+      (el, k) => el.on_action(modelAction(k), (_e, cx) => this.modelKey(k, cx)),
+      this.herdrKeys.reduce(
+        (el, k) => el.on_action(keyAction(k), (_e, cx) => this.herdrKey(k, cx)),
+        v_flex()
+          .key_context('OmoComposer')
+          .on_action(keyAction(COPY), (_e, cx) => this.copy(cx)),
+      ),
     )
     return composer
       .gap(6)
@@ -1349,7 +1514,7 @@ export default class OmoTab extends View {
       .child(this.inputBox(t))
   }
 
-  commandMenu(t: Theme, items: SlashCommand[]) {
+  commandMenu(t: Theme, items: MenuRow[]) {
     const at = Math.min(this.menuAt, items.length - 1)
     return v_flex()
       .id('omo-commands')
@@ -1359,7 +1524,7 @@ export default class OmoTab extends View {
       .border(1)
       .border_color(t.border)
       .children(
-        items.map((command, i) =>
+        items.map((row, i) =>
           h_flex()
             .id(`omo-command-${i}`)
             .h(30)
@@ -1371,8 +1536,8 @@ export default class OmoTab extends View {
             .cursor_pointer()
             .when(i === at, (el) => el.bg(t.selected))
             .hover((s) => s.bg(t.hover))
-            .on_click((_e, cx) => this.complete(command, cx))
-            .child(div().flex_none().font_medium().text_size(sized(12.5)).child(invocation(command)))
+            .on_click((_e, cx) => row.pick(cx))
+            .child(div().flex_none().font_medium().text_size(sized(12.5)).child(row.label))
             .child(
               div()
                 .flex_1()
@@ -1380,8 +1545,9 @@ export default class OmoTab extends View {
                 .truncate()
                 .text_size(sized(12))
                 .text_color(t.muted)
-                .child(command.description ?? ''),
-            ),
+                .child(row.detail ?? ''),
+            )
+            .when(row.current, (el) => el.child(div().flex_none().text_color(t.accent_text).child('✓'))),
         ),
       )
   }
@@ -1441,7 +1607,7 @@ export default class OmoTab extends View {
       .text_size(sized(11.5))
       .text_color(t.dim)
       .child(div().min_w_0().truncate().child(this.cwd.replace(home(), '~')))
-      .when(this.model, (el) => el.child(div().child('·')).child(div().flex_none().child(this.model!)))
+      .when(this.model, (el) => el.child(div().child('·')).child(this.modelControls(t)))
       .child(div().flex_1())
       .when(this.shell, (el) =>
         el.child(button(t, 'omo-to-shell', 'Back to shell', 'small', (_e, cx) => this.leave('shell', cx))),
@@ -1468,6 +1634,44 @@ export default class OmoTab extends View {
           .child(div().child(status.text)),
       )
   }
+
+  // Where omo's TUI footer has them: the model, its effort when it reasons, and fast mode where it applies. Each one
+  // changes what it shows when clicked.
+  modelControls(t: Theme) {
+    return h_flex()
+      .flex_none()
+      .gap(10)
+      .items_center()
+      .child(footerControl(t, 'omo-model', this.model!, t.dim, () => this.openPicker('model')))
+      .when(this.reasoning && this.thinkingLevel, (el) =>
+        el.child(
+          footerControl(t, 'omo-thinking', `effort ${this.thinkingLevel}`, t.dim, () =>
+            this.modelCommand('cycle-thinking'),
+          ),
+        ),
+      )
+      .when(this.fastMode || this.provider === FAST_PROVIDER, (el) =>
+        el.child(
+          footerControl(t, 'omo-fast', '⚡ fast', this.fastMode ? t.warning : t.dim, () =>
+            this.modelCommand('toggle-fast'),
+          ),
+        ),
+      )
+  }
+}
+
+function footerControl(t: Theme, id: string, label: string, color: `#${string}`, onClick: () => void) {
+  return div()
+    .id(id)
+    .flex_none()
+    .text_color(color)
+    .cursor_pointer()
+    .hover((s) => s.text_color(t.foreground))
+    .on_click((_e, cx) => {
+      onClick()
+      cx.notify()
+    })
+    .child(label)
 }
 
 // The keys.json bindings that apply in this mod. `layout:<name>` sections are left out: a mod can't tell which layout
@@ -1566,6 +1770,10 @@ function keyAction(keystroke: string): string {
   return `omo_key_${TEXTAREA_KEYS.indexOf(keystroke)}`
 }
 
+function modelAction(keystroke: string): string {
+  return `omo_model_key_${Object.keys(MODEL_KEYS).indexOf(keystroke)}`
+}
+
 function focusedOmoPane(): string | undefined {
   return panes().find((p) => p.mod === 'omo' && p.focused)?.pane
 }
@@ -1633,6 +1841,7 @@ function textColors(t: Theme, omo: OmoTheme | null): Theme {
     ...(palette?.mdItalic === undefined ? {} : { md_italic: pick('mdItalic', t.foreground) }),
     success: pick('success', t.ansi2),
     error: pick('error', t.blocked),
+    warning: pick('warning', t.blocked),
   }
 }
 
@@ -2028,6 +2237,8 @@ const BUILTINS: SlashCommand[] = [
   { name: 'session', description: 'Show session stats', source: 'extension', syntax: 'slash' },
   { name: 'name', description: 'Name this session', source: 'extension', syntax: 'slash' },
   { name: 'reload', description: 'Reload extensions, skills and prompts', source: 'extension', syntax: 'slash' },
+  { name: 'model', description: 'Switch the model', source: 'extension', syntax: 'slash' },
+  { name: 'thinking', description: 'Set the thinking level', source: 'extension', syntax: 'slash' },
 ]
 
 function invocation(command: SlashCommand): string {

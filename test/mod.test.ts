@@ -56,6 +56,7 @@ beforeEach(() => {
     value: () => typed,
     set_value: (value: string) => (typed = value),
     set_selected_range() {},
+    focus() {},
   } as never
 })
 
@@ -171,6 +172,90 @@ describe('streamed events', () => {
   test('reload the history after a new session starts', () => {
     feed({ type: 'response', command: 'new_session', success: true })
     expect(sent).toEqual([{ type: 'get_messages', id: 'history' }])
+  })
+})
+
+describe('model and thinking level', () => {
+  const opus = { provider: 'anthropic', id: 'opus', name: 'Opus', reasoning: true }
+  const sol = { provider: 'chatgpt-subscription', id: 'sol', reasoning: true }
+  const mini = { provider: 'openai', id: 'mini', reasoning: false }
+
+  test('follow every change omo reports, not just the next reply', () => {
+    const state = { model: opus, thinkingLevel: 'high', fastMode: false }
+    feed({ type: 'response', command: 'get_state', success: true, data: state })
+    expect([tab.model, tab.provider, tab.reasoning, tab.thinkingLevel]).toEqual(['opus', 'anthropic', true, 'high'])
+
+    feed(
+      { type: 'model_changed', model: sol, thinkingLevel: 'xhigh', source: 'cycle' },
+      { type: 'service_tier_changed', tier: 'priority', fastMode: true },
+    )
+    expect([tab.model, tab.thinkingLevel, tab.fastMode]).toEqual(['sol', 'xhigh', true])
+
+    feed({ type: 'thinking_level_changed', level: 'low' })
+    expect(tab.thinkingLevel).toBe('low')
+  })
+
+  test('say when there is nothing to cycle to', () => {
+    feed(
+      { type: 'response', command: 'cycle_model', success: true, data: null },
+      { type: 'response', command: 'cycle_thinking_level', success: true, data: null },
+    )
+    expect(tab.items).toEqual([
+      {
+        kind: 'notice',
+        text: 'Fewer than two favorite models to cycle through. Set them with /favorite-models in the TUI.',
+      },
+      { kind: 'notice', text: 'Current model does not support thinking.' },
+    ])
+  })
+
+  test('pick a model for this session from the composer, then give the draft back', () => {
+    typed = 'half a thought'
+    tab.modelKey('ctrl-l', { stop_propagation() {}, notify() {} } as never)
+    expect(typed).toBe('/model ')
+    expect(sent).toEqual([{ type: 'get_available_models', id: 'models' }])
+
+    feed({ type: 'response', command: 'get_available_models', success: true, data: { models: [opus, sol, mini] } })
+    typed = '/model i'
+    expect(tab.pickerRows().map((r) => r.label)).toEqual(['opus', 'sol', 'mini'])
+    typed = '/model chatgpt so'
+    tab.submit(cx)
+    expect(sent.at(-1)).toEqual({
+      type: 'set_model',
+      provider: 'chatgpt-subscription',
+      modelId: 'sol',
+      scope: 'session',
+    })
+    expect(typed).toBe('half a thought')
+  })
+
+  test('pick a thinking level the model offers', () => {
+    tab.thinkingLevel = 'high'
+    tab.openPicker('thinking')
+    feed({
+      type: 'response',
+      command: 'get_available_thinking_levels',
+      success: true,
+      data: { levels: ['off', 'low', 'high'] },
+    })
+    expect(tab.pickerRows().map((r) => [r.label, r.current])).toEqual([
+      ['off', false],
+      ['low', false],
+      ['high', true],
+    ])
+    typed = '/thinking l'
+    tab.submit(cx)
+    expect(sent.at(-1)).toEqual({ type: 'set_thinking_level', level: 'low', scope: 'turn' })
+    expect(typed).toBe('')
+  })
+
+  test('Escape closes a picker and gives the draft back', () => {
+    typed = 'draft'
+    tab.openPicker('model')
+    tab.menuKey({ key: 'escape' } as never, { notify() {}, stop_propagation() {} } as never)
+    feed({ type: 'response', command: 'get_available_models', success: true, data: { models: [opus] } })
+    expect(typed).toBe('draft')
+    expect(tab.pickerRows()).toEqual([])
   })
 })
 
@@ -305,11 +390,12 @@ describe('Herdr keys', () => {
     return passed
   }
 
-  test('binds the textarea chords keys.json also binds, and copy, under the composer', () => {
+  test("binds the textarea chords keys.json also binds, copy, and omo's model chords it leaves free", () => {
     bindings = [
       { section: 'global', keys: 'cmd-]', action: 'agent.next' },
       { section: 'global', keys: 'shift-cmd-up', action: 'tab.select:1' },
       { section: 'global', keys: 'cmd-t', action: 'tab.new' },
+      { section: 'global', keys: 'ctrl-p', action: 'agent.next' },
       { section: 'terminal', keys: 'cmd-a', action: 'terminal.select_all' },
     ]
     let installed: { keystroke: string; context?: string }[] = []
@@ -318,7 +404,27 @@ describe('Herdr keys', () => {
       ['cmd-]', 'OmoComposer > Input'],
       ['cmd-shift-up', 'OmoComposer > Input'],
       ['cmd-c', 'OmoComposer > Input'],
+      ['ctrl-l', 'OmoComposer > Input'],
+      ['ctrl-shift-p', 'OmoComposer > Input'],
+      ['shift-tab', 'OmoComposer > Input'],
     ])
+  })
+
+  test("cycles the model and thinking level on omo's chords", () => {
+    const keyCx = { stop_propagation() {}, notify() {} } as never
+    for (const k of ['ctrl-p', 'ctrl-shift-p', 'shift-tab']) tab.modelKey(k, keyCx)
+    expect(sent).toEqual([
+      { type: 'cycle_model', direction: 'forward' },
+      { type: 'cycle_model', direction: 'backward' },
+      { type: 'cycle_thinking_level' },
+    ])
+  })
+
+  test('runs the model commands keys.json binds, in the copy holding the keyboard', () => {
+    tab.command('toggle-fast')
+    tab.inputFocused = true
+    tab.command('toggle-fast')
+    expect(sent).toEqual([{ type: 'set_fast_mode', enabled: true }])
   })
 
   test('copies the transcript selection unless the input has its own', () => {
@@ -510,6 +616,8 @@ describe('submitting', () => {
     ['/name release prep', [{ type: 'set_session_name', name: 'release prep' }]],
     ['/reload', [{ type: 'reload' }]],
     ['/name', [{ type: 'prompt', message: '/name' }]],
+    ['/model openai/gpt-x', [{ type: 'set_model', provider: 'openai', modelId: 'gpt-x', scope: 'session' }]],
+    ['/thinking high', [{ type: 'set_thinking_level', level: 'high', scope: 'turn' }]],
     ['/goal ship it', [{ type: 'prompt', message: '/goal ship it' }]],
   ])('%s', (message, expected) => {
     tab.menuDismissed = true

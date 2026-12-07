@@ -30,6 +30,11 @@ homo fix the tests  # open it with a first prompt
 
 In the GUI, **Open in TUI** hands the session to an omo TUI, and **Back to shell** returns to the shell it replaced.
 
+The model and thinking level take omo's TUI keys: ctrl+l picks a model (or `/model`), ctrl+p and ctrl+shift+p cycle
+favorite models, and shift+tab cycles the thinking level (or `/thinking`). The footer's model, effort and fast mode are
+clickable too. A key Herdr's `keys.json` binds stays Herdr's; bind `omo.select-model`, `omo.next-model`,
+`omo.previous-model`, `omo.cycle-thinking` or `omo.toggle-fast` under `"mod:omo"` to use other keys.
+
 ## Uninstall
 
 ```sh

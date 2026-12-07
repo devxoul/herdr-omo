@@ -37,6 +37,16 @@ interface Message {
   errorMessage?: string
 }
 
+export type ThinkingLevel = 'off' | 'minimal' | 'low' | 'medium' | 'high' | 'xhigh' | 'max'
+
+// The fields of omo's Model this tab reads.
+export interface Model {
+  provider: string
+  id: string
+  name?: string
+  reasoning?: boolean
+}
+
 export type StoredMessage =
   | { role: 'user'; content: Content }
   | {
@@ -95,7 +105,21 @@ export type Event =
   | { type: 'response'; command: 'get_messages'; success: true; data: { messages: StoredMessage[] } }
   | { type: 'response'; command: 'get_commands'; success: true; data: { commands: SlashCommand[] } }
   | { type: 'response'; command: 'get_session_stats'; success: true; data: SessionStats }
-  | { type: 'response'; command: 'get_state'; success: true; data: { sessionName?: string } }
+  | {
+      type: 'response'
+      command: 'get_state'
+      success: true
+      data: { sessionName?: string; model: Model | null; thinkingLevel: ThinkingLevel; fastMode?: boolean }
+    }
+  | { type: 'response'; command: 'get_available_models'; success: true; data: { models: Model[] } }
+  | { type: 'response'; command: 'get_available_thinking_levels'; success: true; data: { levels: ThinkingLevel[] } }
+  | {
+      type: 'response'
+      command: 'cycle_model'
+      success: true
+      data: { model: Model; thinkingLevel: ThinkingLevel } | null
+    }
+  | { type: 'response'; command: 'cycle_thinking_level'; success: true; data: { level: ThinkingLevel } | null }
   | {
       type: 'response'
       command:
@@ -108,16 +132,31 @@ export type Event =
         | 'compact'
         | 'set_session_name'
         | 'reload'
+        | 'set_model'
+        | 'set_thinking_level'
+        | 'set_fast_mode'
       success: boolean
       error?: string
     }
   | {
       type: 'response'
-      command: 'get_messages' | 'get_commands' | 'get_session_stats' | 'get_state'
+      command:
+        | 'get_messages'
+        | 'get_commands'
+        | 'get_session_stats'
+        | 'get_state'
+        | 'get_available_models'
+        | 'get_available_thinking_levels'
+        | 'cycle_model'
+        | 'cycle_thinking_level'
       success: false
       error?: string
     }
   | { type: 'commands_changed'; commands: SlashCommand[] }
+  // Any change of model, thinking level or fast mode, whoever made it (this tab, an extension, a retry fallback).
+  | { type: 'model_changed'; model: Model; thinkingLevel: ThinkingLevel }
+  | { type: 'thinking_level_changed'; level: ThinkingLevel }
+  | { type: 'service_tier_changed'; fastMode: boolean }
   | UiRequest
 
 // omo's list of what a prompt can invoke: extension commands (`/goal`) and skills (`$skill:name`).
@@ -146,7 +185,24 @@ export type AnswerResponse =
 export type Command =
   | { type: 'prompt' | 'steer'; message: string }
   | { type: 'abort' | 'new_session' | 'reload' }
-  | { type: 'get_messages' | 'get_commands' | 'get_session_stats' | 'get_state'; id: string }
+  | {
+      type:
+        | 'get_messages'
+        | 'get_commands'
+        | 'get_session_stats'
+        | 'get_state'
+        | 'get_available_models'
+        | 'get_available_thinking_levels'
+      id: string
+    }
+  // scope: 'session' switches this session only, as the TUI's model picker does; without it omo also moves the
+  // default model new sessions open on.
+  | { type: 'set_model'; provider: string; modelId: string; scope: 'session' }
+  | { type: 'cycle_model'; direction: 'forward' | 'backward' }
+  | { type: 'cycle_thinking_level' }
+  // scope: 'turn' sets this session's level, as the TUI's thinking selector does, without remembering it for the model.
+  | { type: 'set_thinking_level'; level: string; scope: 'turn' }
+  | { type: 'set_fast_mode'; enabled: boolean }
   | { type: 'compact'; customInstructions?: string }
   | { type: 'set_session_name'; name: string }
   | ({ type: 'extension_ui_response'; id: string } & AnswerResponse)
