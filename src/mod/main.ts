@@ -719,12 +719,20 @@ export default class OmoTab extends View {
       case 'user':
         return h_flex()
           .justify_end()
-          .child(div().max_w(560).px(14).py(9).rounded(14).bg(t.raised).whitespace_normal().child(item.text))
+          .child(
+            div()
+              .max_w(560)
+              .px(14)
+              .py(9)
+              .rounded(14)
+              .bg(t.raised)
+              .child(plain(`user-${i}`, item.text)),
+          )
       case 'assistant': {
         const blocks = item.blocks.flatMap((block, b) => {
           if (!block?.text.trim()) return []
           if (block.type === 'thinking') return [this.thinking(t, block, `think-${i}-${b}`)]
-          return [TextView.markdown(`md-${i}-${b}`, block.text)]
+          return [TextView.markdown(`md-${i}-${b}`, block.text).selectable(true)]
         })
         return blocks.length ? v_flex().gap(10).min_w_0().children(blocks) : null
       }
@@ -738,9 +746,17 @@ export default class OmoTab extends View {
           .border(1)
           .border_color(tint(t.blocked, '55'))
           .child(div().flex_none().text_color(t.blocked).child('!'))
-          .child(div().flex_1().min_w_0().whitespace_normal().child(item.text))
+          .child(
+            div()
+              .flex_1()
+              .min_w_0()
+              .child(plain(`error-${i}`, item.text)),
+          )
       case 'notice':
-        return div().text_color(t.dim).text_size(sized(12)).child(item.text)
+        return div()
+          .text_color(t.dim)
+          .text_size(sized(12))
+          .child(plain(`notice-${i}`, item.text))
     }
   }
 
@@ -767,7 +783,14 @@ export default class OmoTab extends View {
           .child(div().child('Thinking')),
       )
       .when(open, (el) =>
-        el.child(div().ml(4).pl(12).border_l(2).border_color(t.border).whitespace_normal().child(block.text.trim())),
+        el.child(
+          div()
+            .ml(4)
+            .pl(12)
+            .border_l(2)
+            .border_color(t.border)
+            .child(plain(`${id}-text`, block.text.trim())),
+        ),
       )
   }
 
@@ -832,8 +855,7 @@ export default class OmoTab extends View {
             .text_color(t.muted)
             .text_size(sized(12))
             .line_height(1.45)
-            .whitespace_normal()
-            .child(tool.result!.slice(0, 8000)),
+            .child(plain(`${id}-result-text`, tool.result!.slice(0, 8000))),
         ),
       )
   }
@@ -844,8 +866,8 @@ export default class OmoTab extends View {
         return askPanel(
           t,
           [
-            div().font_semibold().whitespace_normal().child(ask.title),
-            div().text_color(t.muted).whitespace_normal().child(ask.message),
+            div().font_semibold().child(plain('omo-ask-title', ask.title)),
+            div().text_color(t.muted).child(plain('omo-ask-message', ask.message)),
           ],
           [
             button(t, 'omo-yes', 'Yes', 'primary', (_e, cx) => this.answer({ confirmed: true }, cx)),
@@ -856,7 +878,7 @@ export default class OmoTab extends View {
         return askPanel(
           t,
           [
-            div().font_semibold().whitespace_normal().child(ask.title),
+            div().font_semibold().child(plain('omo-ask-title', ask.title)),
             v_flex()
               .gap(6)
               .children(
@@ -873,7 +895,7 @@ export default class OmoTab extends View {
         return askPanel(
           t,
           [
-            div().font_semibold().whitespace_normal().child(ask.title),
+            div().font_semibold().child(plain('omo-ask-title', ask.title)),
             div().text_color(t.muted).child('Type the answer below and press Enter.'),
           ],
           [button(t, 'omo-dismiss', 'Dismiss', 'plain', (_e, cx) => this.answer({ cancelled: true }, cx))],
@@ -893,7 +915,7 @@ export default class OmoTab extends View {
                   .text_color(t.dim)
                   .child(q.multiSelect ? `${q.header.toUpperCase()} · PICK ANY` : q.header.toUpperCase()),
               )
-              .child(div().whitespace_normal().child(q.question))
+              .child(div().child(plain(`omo-q-${qi}-text`, q.question)))
               .child(
                 v_flex()
                   .gap(6)
@@ -1142,6 +1164,19 @@ function working(t: Theme) {
     .text_color(t.dim)
     .child(div().w(6).h(6).rounded_full().bg(t.working))
     .child(div().child('Working…'))
+}
+
+// Only TextView text can be selected and copied, so plain text goes through Markdown escaped to read literally:
+// punctuation backslashed, every line break a hard break, and leading indentation kept as no-break spaces so it
+// never turns into a code block.
+function plain(id: string, text: string) {
+  const source = text
+    .replace(/\s+$/, '')
+    .replace(/[!-/:-@[-`{-~]/g, '\\$&')
+    .split(/\r?\n/)
+    .map((line) => line.replace(/^[ \t]+/, (indent) => indent.replace(/\t/g, '    ').replace(/ /g, '\u00a0')))
+    .join('\\\n')
+  return TextView.markdown(id, source).raw_html(false).selectable(true)
 }
 
 // The theme's color at low alpha, for tinted backgrounds that follow light and dark themes.
